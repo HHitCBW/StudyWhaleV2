@@ -31,6 +31,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path build\test-classes | Out-Null
           $src = @(
             "src\com\whale\studyhelper\CardsEnc.java",
+            "src\com\whale\studyhelper\ChaoxingModels.java",
             "src\com\whale\studyhelper\FishLog.java",
             "src\com\whale\studyhelper\Gradients.java",
             "src\com\whale\studyhelper\Haptics.java",
@@ -43,6 +44,7 @@ jobs:
           )
           $tests = @(
             "tests\CardsEncTest.java",
+            "tests\ChaoxingModelsTest.java",
             "tests\FishLogTest.java",
             "tests\GradientsTest.java",
             "tests\NetGuardTest.java",
@@ -51,7 +53,7 @@ jobs:
             "tests\UiMotionTest.java"
           )
           javac --release 8 -encoding UTF-8 -classpath $plat -d build\test-classes @src @tests
-          foreach ($cls in @("CardsEncTest","FishLogTest","GradientsTest","NetGuardTest","SpringInterpolatorTest","ThemesTest","UiMotionTest")) {
+          foreach ($cls in @("CardsEncTest","ChaoxingModelsTest","FishLogTest","GradientsTest","NetGuardTest","SpringInterpolatorTest","ThemesTest","UiMotionTest")) {
             Write-Host "Running $cls..."
             java -cp "build\test-classes;$plat" "com.whale.studyhelper.$cls"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
