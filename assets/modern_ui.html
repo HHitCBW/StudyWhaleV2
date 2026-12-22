@@ -1,0 +1,964 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<title>网课小鲸鱼 · Modern UI</title>
+<style>
+  :root {
+    --bg: #FAF9F5;
+    --surface: #FFFFFF;
+    --stroke: #E8E5DC;
+    --navy: #1F1E1C;
+    --ink: #262522;
+    --muted: #64615A;
+    --accent: #B85434;
+    --on-primary: #FFFFFF;
+    --soft-bg: #F6ECE7;
+    --soft-stroke: #E9D2C8;
+    --soft-text: #8C3B21;
+    --input-bg: #FDFCF9;
+    --shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+    --dock-bg: rgba(255, 255, 255, 0.90);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+    transition: background-color .22s ease, color .22s ease;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app {
+    max-width: 480px;
+    margin: 0 auto;
+    padding: 20px 16px 104px;
+  }
+
+  /* Topbar */
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand-badge {
+    width: 38px; height: 38px; border-radius: 13px; flex-shrink: 0;
+    background: var(--soft-bg); border: 1px solid var(--soft-stroke);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--soft-text); font-weight: 800; font-size: 18px;
+  }
+  .brand-title { font-size: 19px; font-weight: 800; color: var(--navy); letter-spacing: -0.02em; line-height: 1.15; }
+  .brand-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .icon-pill {
+    height: 34px; padding: 0 11px; border-radius: 999px;
+    border: 1px solid var(--stroke); background: var(--surface);
+    color: var(--ink); font-size: 12px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+    transition: transform .14s cubic-bezier(.34,1.56,.64,1), opacity .15s;
+  }
+  .icon-pill:active { transform: scale(0.94); }
+
+  /* Subpage Header */
+  .sub-hd {
+    display: flex; align-items: center; gap: 10px;
+    margin-bottom: 14px;
+  }
+  .back-btn {
+    width: 36px; height: 36px; border-radius: 12px;
+    border: 1px solid var(--stroke); background: var(--surface);
+    color: var(--navy); font-size: 18px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0;
+  }
+  .back-btn:active { transform: scale(0.94); }
+  .sub-title { font-size: 19px; font-weight: 800; color: var(--navy); letter-spacing: -0.02em; }
+
+  /* Card */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--stroke);
+    border-radius: 20px;
+    padding: 18px;
+    margin-bottom: 14px;
+    box-shadow: var(--shadow);
+    transition: background-color .22s ease, border-color .22s ease;
+  }
+  .card-hd {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 12px; gap: 8px;
+  }
+  .card-title { font-size: 16px; font-weight: 700; color: var(--navy); letter-spacing: -0.02em; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; white-space: nowrap;
+    background: var(--soft-bg); color: var(--soft-text); border: 1px solid var(--soft-stroke);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+  .dot.pulse { animation: pulse 1.6s infinite; }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(184, 84, 52, 0.55); }
+    70% { box-shadow: 0 0 0 7px rgba(184, 84, 52, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(184, 84, 52, 0); }
+  }
+
+  .notice {
+    border-radius: 14px; padding: 11px 14px; margin-bottom: 14px;
+    background: var(--soft-bg); border: 1px solid var(--soft-stroke);
+    color: var(--soft-text); font-size: 12.5px; line-height: 1.5;
+  }
+  .meta-row { font-size: 13px; color: var(--muted); line-height: 1.55; margin-bottom: 12px; }
+  .progress-wrap {
+    height: 8px; border-radius: 999px; background: var(--soft-bg);
+    overflow: hidden; margin-bottom: 14px; border: 1px solid var(--soft-stroke);
+  }
+  .progress-bar {
+    height: 100%; border-radius: 999px; background: var(--accent);
+    width: 0%; transition: width .35s ease;
+  }
+
+  /* Buttons */
+  .btn {
+    width: 100%; height: 46px; border-radius: 14px;
+    font-size: 14.5px; font-weight: 700; letter-spacing: 0.01em;
+    border: 1px solid transparent; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: transform .15s cubic-bezier(.34,1.56,.64,1), opacity .15s;
+  }
+  .btn:active { transform: scale(0.96); }
+  .btn-primary { background: var(--accent); color: var(--on-primary); }
+  .btn-soft { background: var(--soft-bg); color: var(--soft-text); border-color: var(--soft-stroke); }
+  .btn-outline { background: var(--input-bg); color: var(--ink); border-color: var(--stroke); }
+  .btn-sm { height: 36px; padding: 0 12px; width: auto; font-size: 12.5px; border-radius: 11px; }
+
+  /* Grid & Tiles */
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .quick-tile {
+    background: var(--input-bg); border: 1px solid var(--stroke);
+    border-radius: 16px; padding: 13px 14px; cursor: pointer; text-align: left;
+    transition: transform .14s cubic-bezier(.34,1.56,.64,1), border-color .15s;
+  }
+  .quick-tile:active { transform: scale(0.96); }
+  .quick-tile-ic { font-size: 18px; margin-bottom: 6px; }
+  .quick-tile-t { font-size: 13.5px; font-weight: 700; color: var(--navy); }
+  .quick-tile-s { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  /* Course List */
+  .course-list { display: flex; flex-direction: column; gap: 8px; }
+  .course-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 14px; border-radius: 14px;
+    border: 1.5px solid var(--stroke); background: var(--input-bg);
+    cursor: pointer; text-align: left; width: 100%;
+    transition: border-color .15s, background-color .15s, transform .12s;
+  }
+  .course-item:active { transform: scale(0.98); }
+  .course-item.active { border-color: var(--accent); background: var(--soft-bg); }
+  .course-name { font-size: 13.5px; font-weight: 700; color: var(--navy); line-height: 1.35; }
+  .course-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  /* Key-Value List (Dashboard & Info) */
+  .kv-list { display: flex; flex-direction: column; }
+  .kv-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 0; border-bottom: 1px solid var(--stroke);
+    font-size: 13.5px;
+  }
+  .kv-row:last-child { border-bottom: 0; padding-bottom: 2px; }
+  .kv-k { color: var(--muted); flex-shrink: 0; }
+  .kv-v { color: var(--navy); font-weight: 600; text-align: right; word-break: break-word; }
+
+  /* Bar Chart (Dashboard 7-day) */
+  .bar-chart {
+    display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px;
+    align-items: end; height: 112px; padding-top: 16px;
+  }
+  .bar-col { display: flex; flex-direction: column; align-items: center; gap: 6px; height: 100%; justify-content: flex-end; }
+  .bar-val { font-size: 10.5px; color: var(--muted); font-weight: 600; }
+  .bar-track {
+    width: 100%; max-width: 28px; flex: 1; background: var(--input-bg);
+    border: 1px solid var(--stroke); border-radius: 8px;
+    display: flex; align-items: flex-end; overflow: hidden;
+  }
+  .bar-fill { width: 100%; background: var(--accent); border-radius: 6px; transition: height .35s ease; min-height: 4px; }
+  .bar-lbl { font-size: 11px; color: var(--muted); }
+
+  /* Settings Controls */
+  .set-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 11px 0; border-bottom: 1px solid var(--stroke);
+  }
+  .set-row:last-child { border-bottom: 0; padding-bottom: 2px; }
+  .set-main { min-width: 0; }
+  .set-t { font-size: 14px; font-weight: 700; color: var(--navy); }
+  .set-s { font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.4; }
+
+  /* Toggle switch */
+  .switch {
+    position: relative; width: 46px; height: 26px; border-radius: 999px;
+    background: var(--stroke); border: 0; cursor: pointer; flex-shrink: 0;
+    transition: background-color .18s ease;
+  }
+  .switch::after {
+    content: ""; position: absolute; top: 3px; left: 3px;
+    width: 20px; height: 20px; border-radius: 50%; background: #FFFFFF;
+    box-shadow: 0 1px 3px rgba(0,0,0,.22);
+    transition: transform .18s cubic-bezier(.34,1.56,.64,1);
+  }
+  .switch.on { background: var(--accent); }
+  .switch.on::after { transform: translateX(20px); }
+
+  /* Inputs & Segments */
+  .field-lbl { font-size: 12.5px; font-weight: 600; color: var(--muted); margin: 10px 0 6px; }
+  .field-lbl:first-child { margin-top: 0; }
+  .input {
+    width: 100%; height: 44px; padding: 0 13px; border-radius: 13px;
+    border: 1px solid var(--stroke); background: var(--input-bg);
+    color: var(--ink); font-size: 13.5px; outline: none;
+  }
+  .input:focus { border-color: var(--accent); }
+  .seg-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+  .seg-btn {
+    height: 36px; border-radius: 11px; border: 1px solid var(--stroke);
+    background: var(--input-bg); color: var(--ink);
+    font-size: 12.5px; font-weight: 700; cursor: pointer;
+  }
+  .seg-btn.active { background: var(--accent); color: var(--on-primary); border-color: var(--accent); }
+  input[type="range"] { width: 100%; accent-color: var(--accent); margin: 6px 0; }
+
+  /* Logs */
+  .log-box {
+    background: var(--input-bg); border: 1px solid var(--stroke);
+    border-radius: 14px; padding: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px; color: var(--muted); line-height: 1.6;
+    max-height: 160px; overflow-y: auto; white-space: pre-wrap; word-break: break-all;
+  }
+
+  /* Stats & Heatmap */
+  .stat-val { font-size: 24px; font-weight: 800; color: var(--navy); letter-spacing: -0.03em; }
+  .stat-lbl { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .cal-weekdays { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; margin-top: 12px; text-align: center; }
+  .cal-wd { font-size: 11px; font-weight: 700; color: var(--muted); padding-bottom: 2px; }
+  .heatmap { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; margin-top: 6px; }
+  .hm-cell {
+    aspect-ratio: 1; border-radius: 9px;
+    border: 1px solid transparent;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 600;
+  }
+  .hm-cell.empty { visibility: hidden; }
+  .hm-cell.none { background: transparent; color: var(--muted); border-color: transparent; opacity: 0.72; }
+  .hm-cell.opened { background: var(--accent); color: var(--on-primary); opacity: 0.72; font-weight: 700; }
+  .hm-cell.watched { background: var(--accent); color: var(--on-primary); opacity: 1; font-weight: 800; }
+  .hm-cell.today { box-shadow: inset 0 0 0 1.5px var(--navy); opacity: 1; }
+  .cal-legend {
+    display: flex; align-items: center; justify-content: flex-end; gap: 12px;
+    margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--stroke);
+    font-size: 11.5px; color: var(--muted);
+  }
+  .cal-lg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .cal-lg-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+
+  /* Theme cards */
+  .theme-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .theme-card {
+    border-radius: 16px; padding: 12px; border: 1.5px solid var(--stroke);
+    background: var(--input-bg); cursor: pointer; text-align: left;
+    transition: transform .14s ease, border-color .15s;
+  }
+  .theme-card:active { transform: scale(0.97); }
+  .theme-card.active { border-color: var(--accent); background: var(--soft-bg); }
+  .swatch-row { display: flex; gap: 5px; margin-bottom: 8px; }
+  .swatch { width: 16px; height: 16px; border-radius: 50%; border: 1px solid rgba(128,128,128,.25); }
+  .theme-name { font-size: 13.5px; font-weight: 700; color: var(--navy); }
+  .theme-tag { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  /* Floating Bottom Dock (4 items: 主页 / 摸鱼 / 仪表盘 / 皮肤) */
+  .dock-wrap {
+    position: fixed; left: 0; right: 0; bottom: 14px;
+    display: flex; justify-content: center; pointer-events: none; z-index: 50;
+  }
+  .dock-wrap.hidden { display: none; }
+  .dock {
+    pointer-events: auto;
+    display: flex; align-items: center; gap: 3px;
+    padding: 5px; border-radius: 999px;
+    background: var(--dock-bg);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border: 1px solid var(--stroke);
+    box-shadow: 0 8px 28px rgba(0,0,0,0.10);
+  }
+  .dock-btn {
+    border: 0; background: transparent; color: var(--muted);
+    padding: 8px 13px; border-radius: 999px; cursor: pointer;
+    font-size: 12.5px; font-weight: 700; white-space: nowrap;
+    transition: background-color .18s ease, color .18s ease, transform .14s ease;
+  }
+  .dock-btn:active { transform: scale(0.94); }
+  .dock-btn.active { background: var(--accent); color: var(--on-primary); }
+
+  .view { display: none; animation: fadeIn .18s ease; }
+  .view.active { display: block; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- 主顶栏（进入详细设置子页时自动切换为子页返回栏） -->
+  <div class="topbar" id="mainTopbar">
+    <div class="brand">
+      <div class="brand-badge">🐋</div>
+      <div>
+        <div class="brand-title">网课小鲸鱼</div>
+        <div class="brand-sub" id="verSub">v2.12.0-modern</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button class="icon-pill" id="btnMode" onclick="toggleDark()">☀️ 浅色</button>
+      <button class="icon-pill" onclick="openSettingsView()">⚙️ 设置</button>
+    </div>
+  </div>
+
+  <!-- 设置子页顶栏 -->
+  <div class="sub-hd" id="settingsTopbar" style="display:none">
+    <button class="back-btn" onclick="closeSettingsView()">‹</button>
+    <div class="sub-title">全部详细设置</div>
+  </div>
+
+  <!-- 视图 1：主页控制台 -->
+  <section id="v-home" class="view active">
+    <div class="notice" id="noticeBox">v2.12.2-modern：全现代 WebUI 架构，底部新增仪表盘与规范摸鱼日历，反馈统一迁至 GitHub Issues。</div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">后台刷课引擎</div>
+        <div class="pill"><span class="dot" id="runDot"></span><span id="runLabel">待命中</span></div>
+      </div>
+      <div class="meta-row" id="courseMeta">尚未登录 · 请点击下方「扫码登录」</div>
+      <div class="progress-wrap"><div class="progress-bar" id="progBar"></div></div>
+      <button class="btn btn-primary" id="btnStartStop" onclick="onStartStop()">开始刷课</button>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">课程选择</div>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-outline btn-sm" onclick="callNative('openLogin')">扫码登录</button>
+          <button class="btn btn-soft btn-sm" onclick="callNative('fetchCourses')">刷新课程</button>
+        </div>
+      </div>
+      <div class="course-list" id="courseList">
+        <div class="meta-row" style="margin:0">登录后点「刷新课程」，课程列表会直接出现在这里。</div>
+      </div>
+      <div class="meta-row" id="chapterHint" style="margin:10px 0 0;display:none"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">快捷入口</div>
+        <span style="font-size:12px;color:var(--muted)" id="speedTag">1.5x 倍速</span>
+      </div>
+      <div class="grid-2">
+        <button class="quick-tile" onclick="openSettingsView()">
+          <div class="quick-tile-ic">⚙️</div>
+          <div class="quick-tile-t">全部详细设置</div>
+          <div class="quick-tile-s">答题源 / 保活 / 倍速 / 门槛</div>
+        </button>
+        <button class="quick-tile" onclick="switchTab('dash')">
+          <div class="quick-tile-ic">📊</div>
+          <div class="quick-tile-t">运行仪表盘</div>
+          <div class="quick-tile-s">7 天趋势与实时状态监控</div>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 视图 2：摸鱼日历 -->
+  <section id="v-fish" class="view">
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title" id="fishMonthTitle">本月摸鱼日历</div>
+        <span class="pill" id="openDaysPill">累计打开 0 天</span>
+      </div>
+      <div class="grid-2" style="margin-bottom:4px">
+        <div class="quick-tile" style="cursor:default">
+          <div class="stat-val" id="totalMinVal">0m</div>
+          <div class="stat-lbl">累计自动看课</div>
+        </div>
+        <div class="quick-tile" style="cursor:default">
+          <div class="stat-val" id="todayMinVal">0m</div>
+          <div class="stat-lbl">今日已省时间</div>
+        </div>
+      </div>
+      <div class="cal-weekdays">
+        <div class="cal-wd">日</div><div class="cal-wd">一</div><div class="cal-wd">二</div>
+        <div class="cal-wd">三</div><div class="cal-wd">四</div><div class="cal-wd">五</div><div class="cal-wd">六</div>
+      </div>
+      <div class="heatmap" id="heatmap"></div>
+      <div class="cal-legend">
+        <span class="cal-lg-item"><span class="cal-lg-dot" style="border:1px solid var(--stroke);background:transparent"></span>无记录</span>
+        <span class="cal-lg-item"><span class="cal-lg-dot" style="background:var(--accent);opacity:0.72"></span>打开过</span>
+        <span class="cal-lg-item"><span class="cal-lg-dot" style="background:var(--accent)"></span>已刷课</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 视图 3：仪表盘（位于「摸鱼」与「皮肤」之间） -->
+  <section id="v-dash" class="view">
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">近 7 天自动看课趋势</div>
+        <span class="pill" id="dashTotalPill">0 小时 0 分</span>
+      </div>
+      <div class="bar-chart" id="weekChart"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">实时运行概览</div>
+        <span class="pill" id="dashSvcPill">已停止</span>
+      </div>
+      <div class="kv-list" id="dashKv"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">最近运行日志</div>
+        <button class="btn btn-outline btn-sm" onclick="callNative('copyLogs')">复制日志</button>
+      </div>
+      <div class="log-box" id="logBox">等待同步原生日志…</div>
+    </div>
+  </section>
+
+  <!-- 视图 4：皮肤（全部 8 套 DESIGN.md + 原版主题） -->
+  <section id="v-themes" class="view">
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">DESIGN.md 大厂与经典皮肤</div>
+        <span style="font-size:12px;color:var(--muted)">WCAG AA ≥ 4.5:1</span>
+      </div>
+      <div class="theme-grid" id="themeGrid"></div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><div class="card-title">外观快捷控制</div></div>
+      <div class="set-row">
+        <div class="set-main">
+          <div class="set-t">深色 / 浅色预览</div>
+          <div class="set-s">即时切换当前现代界面明暗模式</div>
+        </div>
+        <button class="switch" id="swDarkTheme" onclick="toggleDark()"></button>
+      </div>
+      <div class="set-row">
+        <div class="set-main">
+          <div class="set-t">全部详细设置</div>
+          <div class="set-s">答题门槛、倍速、AI 答题源、后台保活权限</div>
+        </div>
+        <button class="btn btn-soft btn-sm" onclick="openSettingsView()">打开</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 独立现代视图 5：全部详细设置（零经典页跳转！） -->
+  <section id="v-settings" class="view">
+    <!-- 用户档案与账号 -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title" id="userCardTitle">大肥鱼 #------</div>
+        <button class="btn btn-outline btn-sm" onclick="callNative('logout')">退出登录</button>
+      </div>
+      <div class="field-lbl">自定义称呼</div>
+      <div style="display:flex;gap:8px">
+        <input class="input" id="inUserName" maxlength="24" placeholder="输入你喜欢的称呼" />
+        <button class="btn btn-primary btn-sm" style="height:44px;padding:0 16px" onclick="saveUserName()">保存</button>
+      </div>
+    </div>
+
+    <!-- 后台保活权限 -->
+    <div class="card">
+      <div class="card-hd"><div class="card-title">后台保活权限</div></div>
+      <div class="set-row">
+        <div class="set-main">
+          <div class="set-t">悬浮窗权限</div>
+          <div class="set-s" id="permOverlaySub">检测中…</div>
+        </div>
+        <button class="btn btn-soft btn-sm" onclick="callNative('openOverlay')">去设置</button>
+      </div>
+      <div class="set-row">
+        <div class="set-main">
+          <div class="set-t">忽略电池优化</div>
+          <div class="set-s" id="permBatterySub">检测中…</div>
+        </div>
+        <button class="btn btn-soft btn-sm" onclick="callNative('openBattery')">去开启</button>
+      </div>
+    </div>
+
+    <!-- 刷课与答题策略 -->
+    <div class="card">
+      <div class="card-hd"><div class="card-title">刷课与答题策略</div></div>
+      <div class="set-row">
+        <div class="set-main"><div class="set-t">自动答题</div><div class="set-s">遇到章节测验自动调用配置答题</div></div>
+        <button class="switch" id="swAutoQuiz" onclick="toggleBool('autoQuiz')"></button>
+      </div>
+      <div class="set-row">
+        <div class="set-main"><div class="set-t">自动提交</div><div class="set-s">达到正确率门槛后自动提交试卷</div></div>
+        <button class="switch" id="swAutoSubmit" onclick="toggleBool('autoSubmit')"></button>
+      </div>
+      <div class="set-row">
+        <div class="set-main"><div class="set-t">自动跳下一节</div><div class="set-s">当前任务点完成后自动进入下一章</div></div>
+        <button class="switch" id="swAutoJump" onclick="toggleBool('autoJump')"></button>
+      </div>
+      <div class="set-row">
+        <div class="set-main"><div class="set-t">轻触震动反馈</div><div class="set-s">按键与状态切换时的微震动触感</div></div>
+        <button class="switch" id="swHaptics" onclick="toggleBool('haptics')"></button>
+      </div>
+      <div style="padding-top:12px">
+        <div class="card-hd" style="margin-bottom:4px">
+          <span class="set-t">自动提交正确率门槛</span>
+          <span class="pill" id="thrValPill">80%</span>
+        </div>
+        <input type="range" id="rngThreshold" min="0" max="100" step="5" value="80"
+               oninput="onThresholdInput(this.value)" onchange="saveThreshold(this.value)" />
+      </div>
+      <div style="padding-top:12px">
+        <div class="field-lbl" style="margin-top:0">视频播放倍速</div>
+        <div class="seg-row" id="speedSegs">
+          <button class="seg-btn" data-sp="100" onclick="setSpeed(100)">1.0x</button>
+          <button class="seg-btn" data-sp="125" onclick="setSpeed(125)">1.25x</button>
+          <button class="seg-btn" data-sp="150" onclick="setSpeed(150)">1.5x</button>
+          <button class="seg-btn" data-sp="175" onclick="setSpeed(175)">1.75x</button>
+          <button class="seg-btn" data-sp="200" onclick="setSpeed(200)">2.0x</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- AI 答题源配置（Keystore 加密存储） -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">AI 答题源（Keystore 加密）</div>
+        <span class="pill" id="keyStatusPill">未配置 Key</span>
+      </div>
+      <div class="field-lbl">API Base URL（仅限 HTTPS）</div>
+      <input class="input" id="inApiBase" placeholder="https://api.deepseek.com/v1" />
+      <div class="field-lbl">模型名称</div>
+      <input class="input" id="inApiModel" placeholder="deepseek-flash" />
+      <div class="field-lbl">API Key（留空保持原密文不变）</div>
+      <input class="input" id="inApiKey" type="password" placeholder="输入新的 sk-... 将自动 AES-GCM 加密" />
+      <div class="grid-2" style="margin-top:12px">
+        <button class="btn btn-primary" onclick="saveApiConfig()">保存答题源</button>
+        <button class="btn btn-outline" onclick="clearApiKey()">清除已存 Key</button>
+      </div>
+    </div>
+
+    <!-- 反馈与关于 -->
+    <div class="card">
+      <div class="card-hd"><div class="card-title">关于与反馈</div></div>
+      <div class="kv-list" style="margin-bottom:12px">
+        <div class="kv-row"><span class="kv-k">当前版本</span><span class="kv-v" id="aboutVer">v2.12.3</span></div>
+        <div class="kv-row"><span class="kv-k">自适应引擎</span><span class="kv-v" id="aboutDev">Android</span></div>
+      </div>
+      <div class="grid-2">
+        <button class="btn btn-soft" onclick="callNative('feedback')">GitHub Issues 反馈</button>
+        <button class="btn btn-outline" onclick="callNative('copyLogs')">复制运行日志</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- 悬浮毛玻璃底栏：主页 / 摸鱼 / 仪表盘 / 皮肤 -->
+<div class="dock-wrap" id="dockWrap">
+  <nav class="dock">
+    <button class="dock-btn active" data-tab="home" onclick="switchTab('home')">主页</button>
+    <button class="dock-btn" data-tab="fish" onclick="switchTab('fish')">摸鱼</button>
+    <button class="dock-btn" data-tab="dash" onclick="switchTab('dash')">仪表盘</button>
+    <button class="dock-btn" data-tab="themes" onclick="switchTab('themes')">皮肤</button>
+  </nav>
+</div>
+
+<script>
+const PALETTES = {
+  claude: {
+    name: '克劳德暖纸', tag: 'Anthropic 暖白',
+    light: { bg:'#FAF9F5', surface:'#FFFFFF', stroke:'#E8E5DC', navy:'#1F1E1C', ink:'#262522', muted:'#64615A', accent:'#B85434', onPrimary:'#FFFFFF', softBg:'#F6ECE7', softStroke:'#E9D2C8', softText:'#8C3B21', inputBg:'#FDFCF9', dock:'rgba(255,255,255,.90)', shadow:'0 2px 10px rgba(0,0,0,.04)' },
+    dark:  { bg:'#141413', surface:'#1E1D1B', stroke:'#32302C', navy:'#F3F1EA', ink:'#ECEAE2', muted:'#A8A49A', accent:'#E89272', onPrimary:'#230E06', softBg:'#2B221E', softStroke:'#45342D', softText:'#F5BFA9', inputBg:'#181715', dock:'rgba(30,29,27,.90)', shadow:'none' }
+  },
+  linear: {
+    name: 'Linear 极光', tag: '曜石黑 + 靛蓝',
+    light: { bg:'#F7F8FA', surface:'#FFFFFF', stroke:'#E2E5EC', navy:'#13151B', ink:'#1C1F26', muted:'#5A6070', accent:'#4F5BD5', onPrimary:'#FFFFFF', softBg:'#EEF0FD', softStroke:'#D3D8FA', softText:'#3640A8', inputBg:'#FAFBFD', dock:'rgba(255,255,255,.90)', shadow:'0 2px 10px rgba(0,0,0,.04)' },
+    dark:  { bg:'#08090A', surface:'#121316', stroke:'#242730', navy:'#F4F5F8', ink:'#EAECEF', muted:'#9BA1B0', accent:'#8A96FF', onPrimary:'#0A0D29', softBg:'#191C2B', softStroke:'#2C314D', softText:'#C5CCFF', inputBg:'#0D0E12', dock:'rgba(18,19,22,.90)', shadow:'none' }
+  },
+  vercel: {
+    name: 'Vercel 极简', tag: '极致黑白 OLED',
+    light: { bg:'#FAFAFA', surface:'#FFFFFF', stroke:'#E5E5E5', navy:'#000000', ink:'#171717', muted:'#666666', accent:'#111111', onPrimary:'#FFFFFF', softBg:'#F2F2F2', softStroke:'#DADADA', softText:'#171717', inputBg:'#FAFAFA', dock:'rgba(255,255,255,.92)', shadow:'0 2px 10px rgba(0,0,0,.04)' },
+    dark:  { bg:'#000000', surface:'#111111', stroke:'#262626', navy:'#FFFFFF', ink:'#EDEDED', muted:'#A1A1A1', accent:'#EDEDED', onPrimary:'#000000', softBg:'#1C1C1C', softStroke:'#333333', softText:'#EDEDED', inputBg:'#0A0A0A', dock:'rgba(17,17,17,.92)', shadow:'none' }
+  },
+  ocean: {
+    name: '鲸鱼蓝', tag: '原版经典配色',
+    light: { bg:'#F2F4F8', surface:'#FFFFFF', stroke:'#DDE3EC', navy:'#0B2A5B', ink:'#1E2A3B', muted:'#5B6B82', accent:'#2563EB', onPrimary:'#FFFFFF', softBg:'#EAF1FF', softStroke:'#C7D8FA', softText:'#1B438C', inputBg:'#F7F9FC', dock:'rgba(255,255,255,.90)', shadow:'0 2px 10px rgba(0,0,0,.04)' },
+    dark:  { bg:'#0B1220', surface:'#151F31', stroke:'#25324A', navy:'#E6EDF7', ink:'#E6EDF7', muted:'#9AA8BD', accent:'#7DA2FF', onPrimary:'#06122B', softBg:'#1B2B4A', softStroke:'#2D4166', softText:'#B9CCFF', inputBg:'#101A2B', dock:'rgba(21,31,49,.90)', shadow:'none' }
+  },
+  jade: {
+    name: '青竹', tag: '沉静墨绿松石',
+    light: { bg:'#F1F6F4', surface:'#FFFFFF', stroke:'#D7E6E0', navy:'#0C3B33', ink:'#162B26', muted:'#4F635D', accent:'#0F766E', onPrimary:'#FFFFFF', softBg:'#E3F2ED', softStroke:'#BFDCCF', softText:'#0B5249', inputBg:'#F5F9F7', dock:'rgba(255,255,255,.90)', shadow:'0 2px 10px rgba(0,0,0,.04)' },
+    dark:  { bg:'#0A1512', surface:'#12211D', stroke:'#22332D', navy:'#E2F1EA', ink:'#E6F0EA', muted:'#9DB3AA', accent:'#66C7B5', onPrimary:'#04201A', softBg:'#173029', softStroke:'#28453A', softText:'#B6E4D4', inputBg:'#0E1D18', dock:'rgba(18,33,29,.90)', shadow:'none' }
+  },
+  amber: {
+    name: '暖橘', tag: '明亮温暖琥珀',
+    light: { bg:'#FBF6F1', surface:'#FFFFFF', stroke:'#EADFD3', navy:'#5A2E0B', ink:'#33251B', muted:'#6E5A48', accent:'#B45309', onPrimary:'#FFFFFF', softBg:'#FCEBD8', softStroke:'#F0D3AC', softText:'#7A3D06', inputBg:'#FFFAF5', dock:'rgba(255,255,255,.90)', shadow:'0 2px 10px rgba(0,0,0,.04)' },
+    dark:  { bg:'#17110B', surface:'#241A11', stroke:'#3A2C1E', navy:'#F6E9D8', ink:'#F2E8DB', muted:'#BFA98F', accent:'#E5A65B', onPrimary:'#2A1503', softBg:'#33240F', softStroke:'#4C3620', softText:'#F1CD98', inputBg:'#1C140D', dock:'rgba(36,26,17,.90)', shadow:'none' }
+  },
+  violet: {
+    name: '紫藤', tag: '优雅冷静淡紫',
+    light: { bg:'#F6F3FA', surface:'#FFFFFF', stroke:'#E2DAEE', navy:'#33195E', ink:'#251B33', muted:'#635A73', accent:'#6D28D9', onPrimary:'#FFFFFF', softBg:'#EFE7FB', softStroke:'#D6C4F0', softText:'#4C1D95', inputBg:'#FAF7FD', dock:'rgba(255,255,255,.90)', shadow:'0 2px 10px rgba(0,0,0,.04)' },
+    dark:  { bg:'#100C17', surface:'#1B1526', stroke:'#2E2540', navy:'#EDE5F7', ink:'#EDE7F4', muted:'#AC9DBF', accent:'#B69AE8', onPrimary:'#180B2E', softBg:'#271B3C', softStroke:'#3B2C57', softText:'#DCCBF3', inputBg:'#140F1D', dock:'rgba(27,21,38,.90)', shadow:'none' }
+  },
+  graphite: {
+    name: '石墨', tag: '低饱和中性灰',
+    light: { bg:'#F2F3F5', surface:'#FFFFFF', stroke:'#DCDFE4', navy:'#1A1D23', ink:'#181B21', muted:'#58606D', accent:'#334155', onPrimary:'#FFFFFF', softBg:'#E8EAEE', softStroke:'#CFD4DC', softText:'#1F2937', inputBg:'#F7F8FA', dock:'rgba(255,255,255,.90)', shadow:'0 2px 10px rgba(0,0,0,.04)' },
+    dark:  { bg:'#0B0D11', surface:'#16191F', stroke:'#2A2E37', navy:'#E8EAF0', ink:'#E9ECF2', muted:'#9BA3B0', accent:'#A9B6CC', onPrimary:'#0B1018', softBg:'#1D222B', softStroke:'#333A47', softText:'#D5DCE8', inputBg:'#101319', dock:'rgba(22,25,31,.90)', shadow:'none' }
+  }
+};
+
+let lastMainTab = 'home';
+let currentView = 'home';
+let settingsDirtyInputs = false;
+let userDarkOverride = null;
+
+let state = {
+  theme: 'claude',
+  dark: false,
+  running: false,
+  loggedIn: false,
+  course: '尚未登录 · 请点「扫码登录」',
+  chapterHint: '',
+  courseTitle: '',
+  chapterTitle: '',
+  courses: [],
+  selectedCourseIdx: -1,
+  progress: 0,
+  speed: 150,
+  version: '2.12.3',
+  device: 'Android Native',
+  openDays: 1,
+  totalMin: 0,
+  todayMin: 0,
+  weekMin: [0,0,0,0,0,0,0],
+  monthDays: 31,
+  monthFirstWeekday: 0,
+  monthToday: 0,
+  monthOpened: [],
+  monthWatched: [],
+  logs: '等待同步原生日志…',
+  // settings
+  userName: '',
+  userCode: '------',
+  overlayOk: false,
+  batteryOk: false,
+  autoQuiz: true,
+  autoSubmit: true,
+  autoJump: true,
+  haptics: true,
+  threshold: 80,
+  apiBase: 'https://api.deepseek.com/v1',
+  apiModel: 'deepseek-flash',
+  hasApiKey: false
+};
+
+function applyTheme() {
+  const t = PALETTES[state.theme] || PALETTES.claude;
+  const dark = userDarkOverride !== null ? userDarkOverride : !!state.dark;
+  const p = dark ? t.dark : t.light;
+  const r = document.documentElement.style;
+  r.setProperty('--bg', p.bg);
+  r.setProperty('--surface', p.surface);
+  r.setProperty('--stroke', p.stroke);
+  r.setProperty('--navy', p.navy);
+  r.setProperty('--ink', p.ink);
+  r.setProperty('--muted', p.muted);
+  r.setProperty('--accent', p.accent);
+  r.setProperty('--on-primary', p.onPrimary);
+  r.setProperty('--soft-bg', p.softBg);
+  r.setProperty('--soft-stroke', p.softStroke);
+  r.setProperty('--soft-text', p.softText);
+  r.setProperty('--input-bg', p.inputBg);
+  r.setProperty('--dock-bg', p.dock);
+  r.setProperty('--shadow', p.shadow);
+  document.getElementById('btnMode').textContent = dark ? '🌙 深色' : '☀️ 浅色';
+  const swD = document.getElementById('swDarkTheme');
+  if (swD) swD.className = 'switch' + (dark ? ' on' : '');
+  renderThemeGrid(dark);
+}
+
+function renderThemeGrid(dark) {
+  const el = document.getElementById('themeGrid');
+  el.innerHTML = Object.keys(PALETTES).map(id => {
+    const t = PALETTES[id];
+    const p = dark ? t.dark : t.light;
+    return `<button class="theme-card ${state.theme===id?'active':''}" onclick="selectTheme('${id}')">
+      <div class="swatch-row">
+        <span class="swatch" style="background:${p.bg}"></span>
+        <span class="swatch" style="background:${p.surface}"></span>
+        <span class="swatch" style="background:${p.accent}"></span>
+      </div>
+      <div class="theme-name">${t.name}</div>
+      <div class="theme-tag">${t.tag}</div>
+    </button>`;
+  }).join('');
+}
+
+function renderCourses() {
+  const box = document.getElementById('courseList');
+  const ch = document.getElementById('chapterHint');
+  if (!state.courses || !state.courses.length) {
+    box.innerHTML = `<div class="meta-row" style="margin:0">${state.loggedIn ? '已登录，点右上角「刷新课程」读取课程列表。' : '尚未登录，点右上角「扫码登录」完成学习通登录。'}</div>`;
+  } else {
+    box.innerHTML = state.courses.map((c, idx) => {
+      const act = idx === state.selectedCourseIdx;
+      return `<button class="course-item ${act?'active':''}" onclick="pickCourse(${idx})">
+        <div style="min-width:0">
+          <div class="course-name">${esc(c.title || '未命名课程')}</div>
+          ${c.teacher ? `<div class="course-sub">${esc(c.teacher)}</div>` : ''}
+        </div>
+        <span class="pill">${act ? '已选' : '选择'}</span>
+      </button>`;
+    }).join('');
+  }
+  if (state.chapterHint) {
+    ch.style.display = 'block';
+    ch.textContent = state.chapterHint;
+  } else {
+    ch.style.display = 'none';
+  }
+}
+
+function renderDashboard() {
+  const h = Math.floor((state.totalMin || 0) / 60);
+  const m = (state.totalMin || 0) % 60;
+  document.getElementById('dashTotalPill').textContent = `${h} 小时 ${m} 分`;
+  document.getElementById('dashSvcPill').textContent = state.running ? '运行中' : '已停止';
+
+  const arr = (state.weekMin && state.weekMin.length === 7) ? state.weekMin : [0,0,0,0,0,0,0];
+  const maxV = Math.max(10, ...arr);
+  const labels = ['前6','前5','前4','前3','前2','昨','今'];
+  document.getElementById('weekChart').innerHTML = arr.map((v, i) => {
+    const pct = Math.max(6, Math.round((v / maxV) * 100));
+    return `<div class="bar-col">
+      <div class="bar-val">${v > 0 ? v + 'm' : ''}</div>
+      <div class="bar-track"><div class="bar-fill" style="height:${v > 0 ? pct : 4}%;opacity:${v > 0 ? 1 : 0.22}"></div></div>
+      <div class="bar-lbl">${labels[i]}</div>
+    </div>`;
+  }).join('');
+
+  const rows = [
+    ['后台服务', state.running ? '运行中' : '已停止'],
+    ['登录会话', state.loggedIn ? '已登录（学习通本机会话）' : '未登录'],
+    ['累计看课', `${h} 小时 ${m} 分`],
+    ['累计打开', `${state.openDays} 天`],
+    ['当前课程', state.courseTitle || '暂未选择'],
+    ['当前章节', state.chapterTitle || '待命'],
+    ['视频倍速', (state.speed / 100).toFixed(2).replace(/\.00$/, '.0') + 'x'],
+    ['运行环境', state.device || 'Android']
+  ];
+  document.getElementById('dashKv').innerHTML = rows.map(([k, v]) =>
+    `<div class="kv-row"><span class="kv-k">${k}</span><span class="kv-v">${esc(v)}</span></div>`
+  ).join('');
+  document.getElementById('logBox').textContent = state.logs || '暂无运行日志';
+}
+
+function renderFish() {
+  const now = new Date();
+  document.getElementById('fishMonthTitle').textContent = `${now.getFullYear()} 年 ${now.getMonth() + 1} 月摸鱼日历`;
+  document.getElementById('openDaysPill').textContent = `累计打开 ${state.openDays} 天`;
+  document.getElementById('totalMinVal').textContent = `${state.totalMin}m`;
+  document.getElementById('todayMinVal').textContent = `${state.todayMin}m`;
+
+  const days = state.monthDays || 30;
+  const firstWd = Number(state.monthFirstWeekday || 0);
+  const today = Number(state.monthToday || 0);
+  const openedSet = new Set(state.monthOpened || []);
+  const watchedSet = new Set(state.monthWatched || []);
+  let html = '';
+  for (let i = 0; i < firstWd; i++) {
+    html += `<div class="hm-cell empty"></div>`;
+  }
+  for (let d = 1; d <= days; d++) {
+    const watched = watchedSet.has(d);
+    const opened = openedSet.has(d);
+    const cls = watched ? 'watched' : (opened ? 'opened' : 'none');
+    const todayCls = d === today ? ' today' : '';
+    html += `<div class="hm-cell ${cls}${todayCls}">${d}</div>`;
+  }
+  document.getElementById('heatmap').innerHTML = html;
+}
+
+function renderSettings() {
+  const name = state.userName || '大肥鱼';
+  document.getElementById('userCardTitle').textContent = `${name} #${state.userCode || '------'}`;
+  document.getElementById('permOverlaySub').textContent = state.overlayOk ? '已开启（后台保活正常）' : '未开启（建议开启防杀后台）';
+  document.getElementById('permBatterySub').textContent = state.batteryOk ? '已加入白名单' : '未忽略（建议忽略电池优化）';
+  document.getElementById('swAutoQuiz').className = 'switch' + (state.autoQuiz ? ' on' : '');
+  document.getElementById('swAutoSubmit').className = 'switch' + (state.autoSubmit ? ' on' : '');
+  document.getElementById('swAutoJump').className = 'switch' + (state.autoJump ? ' on' : '');
+  document.getElementById('swHaptics').className = 'switch' + (state.haptics ? ' on' : '');
+  document.getElementById('thrValPill').textContent = state.threshold + '%';
+  document.getElementById('rngThreshold').value = state.threshold;
+  document.querySelectorAll('#speedSegs .seg-btn').forEach(b => {
+    b.classList.toggle('active', Number(b.dataset.sp) === Number(state.speed));
+  });
+  document.getElementById('keyStatusPill').textContent = state.hasApiKey ? '已加密保存' : '未配置 Key';
+  document.getElementById('aboutVer').textContent = 'v' + state.version;
+  document.getElementById('aboutDev').textContent = state.device || 'Android';
+
+  if (!settingsDirtyInputs) {
+    document.getElementById('inUserName').value = state.userName || '';
+    document.getElementById('inApiBase').value = state.apiBase || 'https://api.deepseek.com/v1';
+    document.getElementById('inApiModel').value = state.apiModel || 'deepseek-flash';
+  }
+}
+
+function renderAll() {
+  document.getElementById('verSub').textContent = 'v' + state.version;
+  document.getElementById('runLabel').textContent = state.running ? '刷课运行中' : '待命中';
+  document.getElementById('runDot').className = 'dot' + (state.running ? ' pulse' : '');
+  document.getElementById('courseMeta').textContent = state.course;
+  document.getElementById('progBar').style.width = Math.max(0, Math.min(100, state.progress)) + '%';
+  const btn = document.getElementById('btnStartStop');
+  btn.textContent = state.running ? '停止刷课' : '开始刷课';
+  btn.className = 'btn ' + (state.running ? 'btn-soft' : 'btn-primary');
+  document.getElementById('speedTag').textContent = (state.speed / 100).toFixed(2).replace(/\.00$/, '.0') + 'x 倍速';
+
+  renderCourses();
+  renderFish();
+  renderDashboard();
+  renderSettings();
+}
+
+function switchTab(id) {
+  lastMainTab = id;
+  currentView = id;
+  document.getElementById('mainTopbar').style.display = 'flex';
+  document.getElementById('settingsTopbar').style.display = 'none';
+  document.getElementById('dockWrap').classList.remove('hidden');
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.getElementById('v-' + id).classList.add('active');
+  document.querySelectorAll('.dock-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === id));
+  window.scrollTo(0, 0);
+}
+
+function openSettingsView() {
+  currentView = 'settings';
+  settingsDirtyInputs = false;
+  renderSettings();
+  document.getElementById('mainTopbar').style.display = 'none';
+  document.getElementById('settingsTopbar').style.display = 'flex';
+  document.getElementById('dockWrap').classList.add('hidden');
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.getElementById('v-settings').classList.add('active');
+  window.scrollTo(0, 0);
+}
+
+function closeSettingsView() {
+  settingsDirtyInputs = false;
+  switchTab(lastMainTab || 'home');
+}
+
+// 供原生返回键调用：在设置子页时返回上一个 Tab，在非主页 Tab 时返回主页
+window.__whaleHandleBack = function() {
+  if (currentView === 'settings') { closeSettingsView(); return 'handled'; }
+  if (currentView !== 'home') { switchTab('home'); return 'handled'; }
+  return 'exit';
+};
+
+function selectTheme(id) {
+  state.theme = id;
+  applyTheme();
+  callNative('setTheme', id);
+}
+function toggleDark() {
+  const cur = userDarkOverride !== null ? userDarkOverride : !!state.dark;
+  userDarkOverride = !cur;
+  state.dark = userDarkOverride;
+  applyTheme();
+  callNative('setDark', userDarkOverride ? 'dark' : 'light');
+}
+function onStartStop() {
+  if (window.WhaleUi && window.__uiToken) {
+    callNative('toggleStudy');
+  } else {
+    state.running = !state.running;
+    renderAll();
+  }
+}
+function pickCourse(idx) {
+  state.selectedCourseIdx = idx;
+  renderCourses();
+  callNative('selectCourse', String(idx));
+}
+function toggleBool(key) {
+  state[key] = !state[key];
+  renderSettings();
+  callNative('setBool', JSON.stringify({ key, value: state[key] }));
+}
+function onThresholdInput(v) {
+  state.threshold = Number(v);
+  document.getElementById('thrValPill').textContent = state.threshold + '%';
+}
+function saveThreshold(v) {
+  state.threshold = Number(v);
+  callNative('setInt', JSON.stringify({ key: 'threshold', value: state.threshold }));
+}
+function setSpeed(sp) {
+  state.speed = Number(sp);
+  renderAll();
+  callNative('setInt', JSON.stringify({ key: 'speed', value: state.speed }));
+}
+function saveUserName() {
+  const val = document.getElementById('inUserName').value.trim();
+  state.userName = val;
+  settingsDirtyInputs = false;
+  renderSettings();
+  callNative('saveUserName', val);
+}
+function saveApiConfig() {
+  const payload = {
+    base: document.getElementById('inApiBase').value.trim(),
+    model: document.getElementById('inApiModel').value.trim(),
+    key: document.getElementById('inApiKey').value.trim()
+  };
+  document.getElementById('inApiKey').value = '';
+  settingsDirtyInputs = false;
+  callNative('saveApi', JSON.stringify(payload));
+}
+function clearApiKey() {
+  document.getElementById('inApiKey').value = '';
+  callNative('clearApiKey', '');
+}
+
+['inUserName','inApiBase','inApiModel','inApiKey'].forEach(id => {
+  document.getElementById(id).addEventListener('input', () => { settingsDirtyInputs = true; });
+});
+
+function callNative(action, arg) {
+  if (window.WhaleUi && window.__uiToken) {
+    try { window.WhaleUi.onAction(window.__uiToken, action, arg || ''); } catch (e) {}
+  }
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+window.__whaleSync = function(payload) {
+  if (!payload) return;
+  Object.assign(state, payload);
+  applyTheme();
+  renderAll();
+};
+
+applyTheme();
+renderAll();
+</script>
+</body>
+</html>
