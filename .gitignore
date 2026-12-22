@@ -1,0 +1,17 @@
+# Android build artifacts & release outputs (attach APKs to GitHub Releases instead)
+build/
+dist/
+*.apk
+*.idsig
+*.zip
+
+# Signing keystore — NEVER commit private keys to GitHub
+keystore.jks
+*.jks
+*.keystore
+
+# Local IDE / OS files
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
