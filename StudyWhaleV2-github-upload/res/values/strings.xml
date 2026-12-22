@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">网课小鲸鱼</string>
+    <string name="channel_name">后台刷课守护</string>
+    <string name="channel_desc">常驻通知：显示当前课程、视频进度与最近动作</string>
+</resources>
