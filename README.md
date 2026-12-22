@@ -69,8 +69,10 @@ StudyWhaleV2/
 │  └─ LICENSE-userscript.txt      # 内嵌脚本原作者 MIT 许可声明
 ├─ res/                           # 应用图标、通知矢量图、网络安全与备份排除规则
 ├─ src/com/whale/studyhelper/
-│  ├─ MainActivity.java           # 主宿主 Activity、扫码浮层与现代 UI 状态桥接
+│  ├─ MainActivity.java           # 精简宿主 Activity、扫码浮层与学习通会话调度
 │  ├─ ModernUiShell.java          # 安全离线现代 WebUI 容器
+│  ├─ ModernUiBridge.java         # 现代 WebUI 状态序列化与动作路由协调器
+│  ├─ ChaoxingModels.java         # 学习通课程/章节模型、JSON 解析与学习链接构造（纯 Java，可单测）
 │  ├─ StudyWebService.java        # 前台保活服务、隐藏 WebView 与安全 gmXhr 桥
 │  ├─ NetGuard.java               # 192 位令牌校验、学习通域名白名单与 SSRF 地址过滤
 │  ├─ SecretStore.java            # Android Keystore AES-256-GCM 加解密
@@ -79,8 +81,8 @@ StudyWhaleV2/
 │  ├─ FishLog.java                # 摸鱼日历与近 7 天看课时长统计
 │  ├─ Themes.java                 # 8 套主题（浅/深共 16 组语义色板）
 │  ├─ DeviceProfile.java          # 厂商 ROM 与 WebView 版本自适应策略
-│  ├─ Prefs.java / StudyState.java / Haptics.java / Gradients.java / ...
-└─ tests/                         # 7 套零外部依赖纯 JVM 单元测试（共 409 项断言）
+│  ├─ Prefs.java / StudyState.java / Haptics.java / UiMotion.java / ...
+└─ tests/                         # 8 套零外部依赖纯 JVM 单元测试（共 425 项断言）
 ```
 
 ---
