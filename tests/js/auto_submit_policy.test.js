@@ -27,7 +27,8 @@ function makeValidSummary(overrides = {}) {
     confidenceSum: 4.5,
     hasUnresolvedEncryption: false,
     unknownTypeCount: 0,
-    unverifiedCount: 0
+    unverifiedCount: 0,
+    subjectiveCount: 0
   }, overrides);
 }
 
@@ -126,6 +127,31 @@ function makeValidConfig(overrides = {}) {
       makeValidConfig()
     );
     check('unknown question type rejected', dUnknown.allowSubmit === false && dUnknown.reason === 'unknown_question_type');
+
+    // Decision 1A: 主观题永不自动提交
+    const dSubjWork = api.evaluateAutoSubmit(
+      makeValidSummary({ subjectiveCount: 1 }),
+      makeValidConfig()
+    );
+    check('subjective question in work rejected with contains_subjective',
+      dSubjWork.allowSubmit === false && dSubjWork.reason === 'contains_subjective' && !api.isApprovedSubmitDecision(dSubjWork),
+      JSON.stringify(dSubjWork));
+
+    const dSubjPopup = api.evaluateAutoSubmit(
+      makeValidSummary({ entryType: 'popup', totalCount: 1, parsedCount: 1, answeredCount: 1, confidenceSum: 1.0, subjectiveCount: 1 }),
+      makeValidConfig()
+    );
+    check('subjective question in popup rejected with contains_subjective',
+      dSubjPopup.allowSubmit === false && dSubjPopup.reason === 'contains_subjective',
+      JSON.stringify(dSubjPopup));
+
+    const dSubjHw = api.evaluateAutoSubmit(
+      makeValidSummary({ entryType: 'homework', subjectiveCount: 1 }),
+      makeValidConfig()
+    );
+    check('subjective question in homework still rejected with homework_manual_only',
+      dSubjHw.allowSubmit === false && dSubjHw.reason === 'homework_manual_only',
+      JSON.stringify(dSubjHw));
   }
 
   // =========================================================================
@@ -171,7 +197,10 @@ function makeValidConfig(overrides = {}) {
     ['negative unknownTypeCount', makeValidSummary({ unknownTypeCount: -1 }), makeValidConfig()],
     ['unknownTypeCount > parsedCount', makeValidSummary({ totalCount: 5, parsedCount: 5, unknownTypeCount: 6 }), makeValidConfig()],
     ['NaN unverifiedCount', makeValidSummary({ unverifiedCount: NaN }), makeValidConfig()],
-    ['unverifiedCount > parsedCount', makeValidSummary({ totalCount: 5, parsedCount: 5, unverifiedCount: 6 }), makeValidConfig()]
+    ['unverifiedCount > parsedCount', makeValidSummary({ totalCount: 5, parsedCount: 5, unverifiedCount: 6 }), makeValidConfig()],
+    ['negative subjectiveCount', makeValidSummary({ subjectiveCount: -1 }), makeValidConfig()],
+    ['NaN subjectiveCount', makeValidSummary({ subjectiveCount: NaN }), makeValidConfig()],
+    ['subjectiveCount > parsedCount', makeValidSummary({ totalCount: 5, parsedCount: 5, subjectiveCount: 6 }), makeValidConfig()]
   ];
 
   for (const [label, sum, cfg] of invalidCases) {

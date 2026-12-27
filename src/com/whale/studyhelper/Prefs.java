@@ -20,6 +20,11 @@ public final class Prefs {
     /** 注入页面的配置里代替真实 Key 的占位符：真实 Key 只在原生 gmXhr 桥里替换。 */
     public static final String AI_KEY_PLACEHOLDER = "__native__";
     public static final String K_API_MODEL = "api_model";
+    /** 备用 AI 开关、基础地址、模型与 Keystore 加密后的备用 API Key。 */
+    public static final String K_API_BACKUP_ENABLED = "api_backup_enabled";
+    public static final String K_API_BACKUP_BASE = "api_backup_base";
+    public static final String K_API_BACKUP_MODEL = "api_backup_model";
+    public static final String K_API_BACKUP_KEY_ENC = "api_backup_key_enc";
     public static final String K_SPEED = "speed_percent";
     public static final String K_STUDY_URL = "study_url";
     public static final String K_STUDY_COURSE = "study_course";
@@ -38,6 +43,16 @@ public final class Prefs {
     public static final String K_DARK_MODE = "dark_mode_pref";
     /** 欢迎页“首次启动可在设置页改名”的底部小字提示是否已展示过。 */
     public static final String K_WELCOME_HINT_SHOWN = "welcome_hint_shown";
+    /** 两级课程/章节学习计划队列 JSON（StudyPlanManager 持久化）。 */
+    public static final String K_STUDY_PLAN_JSON = "study_plan_json";
+    /** 挂机护栏：仅在 Wi-Fi 下学习。 */
+    public static final String K_GUARD_WIFI_ONLY = "guard_wifi_only";
+    /** 挂机护栏：最低电量百分比（0 表示禁用，限制在 0..50）。 */
+    public static final String K_GUARD_MIN_BATTERY = "guard_min_battery";
+    /** 挂机护栏：定时停止分钟数（0 表示不定时，限制在 0..720）。 */
+    public static final String K_GUARD_TIMER_MINUTES = "guard_timer_minutes";
+    /** 本地智能题库缓存开关（默认开启）。 */
+    public static final String K_QUIZ_CACHE_ENABLED = "quiz_cache_enabled";
 
     private Prefs() {}
 
@@ -146,6 +161,69 @@ public final class Prefs {
         sp(c).edit().putString(FishLog.KEY, log.toJson()).apply();
     }
 
+    /** 读取两级学习计划 JSON 字符串（默认空串）。 */
+    public static String studyPlanJson(Context c) {
+        String v = sp(c).getString(K_STUDY_PLAN_JSON, "");
+        return v == null ? "" : v;
+    }
+
+    /** 保存两级学习计划 JSON；空串或 null 时移除键。 */
+    public static void saveStudyPlanJson(Context c, String json) {
+        if (json == null || json.trim().isEmpty()) {
+            sp(c).edit().remove(K_STUDY_PLAN_JSON).apply();
+            return;
+        }
+        sp(c).edit().putString(K_STUDY_PLAN_JSON, json).apply();
+    }
+
+    /** 加载并反序列化两级学习计划。 */
+    public static StudyPlanManager studyPlan(Context c) {
+        return StudyPlanManager.fromJson(studyPlanJson(c));
+    }
+
+    /** 序列化并保存两级学习计划；plan 为 null 时移除键。 */
+    public static void saveStudyPlan(Context c, StudyPlanManager plan) {
+        saveStudyPlanJson(c, plan == null ? "" : plan.toJson());
+    }
+
+    public static boolean guardWifiOnly(Context c) {
+        return sp(c).getBoolean(K_GUARD_WIFI_ONLY, false);
+    }
+
+    public static void saveGuardWifiOnly(Context c, boolean on) {
+        sp(c).edit().putBoolean(K_GUARD_WIFI_ONLY, on).apply();
+    }
+
+    public static int guardMinBattery(Context c) {
+        return Math.max(0, Math.min(50, sp(c).getInt(K_GUARD_MIN_BATTERY, 0)));
+    }
+
+    public static void saveGuardMinBattery(Context c, int pct) {
+        int clamped = Math.max(0, Math.min(50, pct));
+        sp(c).edit().putInt(K_GUARD_MIN_BATTERY, clamped).apply();
+    }
+
+    public static int guardTimerMinutes(Context c) {
+        return Math.max(0, Math.min(720, sp(c).getInt(K_GUARD_TIMER_MINUTES, 0)));
+    }
+
+    public static void saveGuardTimerMinutes(Context c, int minutes) {
+        int clamped = Math.max(0, Math.min(720, minutes));
+        sp(c).edit().putInt(K_GUARD_TIMER_MINUTES, clamped).apply();
+    }
+
+    public static GuardPolicy.Config guardConfig(Context c) {
+        return new GuardPolicy.Config(guardWifiOnly(c), guardMinBattery(c), guardTimerMinutes(c));
+    }
+
+    public static boolean quizCacheEnabled(Context c) {
+        return sp(c).getBoolean(K_QUIZ_CACHE_ENABLED, true);
+    }
+
+    public static void saveQuizCacheEnabled(Context c, boolean on) {
+        sp(c).edit().putBoolean(K_QUIZ_CACHE_ENABLED, on).apply();
+    }
+
     public static String apiBase(Context c) {
         String v = sp(c).getString(K_API_BASE, "https://api.deepseek.com/v1");
         return v == null ? "" : v.trim();
@@ -201,7 +279,81 @@ public final class Prefs {
     public static String apiUrl(Context c) {
         String base = apiBase(c);
         if (base.isEmpty()) base = "https://api.deepseek.com/v1";
-        return base.endsWith("/chat/completions") ? base : base.replaceAll("/+$", "") + "/chat/completions";
+        return AiRouter.buildCompletionsUrl(base);
+    }
+
+    public static boolean apiBackupEnabled(Context c) {
+        return sp(c).getBoolean(K_API_BACKUP_ENABLED, false);
+    }
+
+    public static void saveApiBackupEnabled(Context c, boolean on) {
+        sp(c).edit().putBoolean(K_API_BACKUP_ENABLED, on).apply();
+    }
+
+    public static String apiBackupBase(Context c) {
+        String v = sp(c).getString(K_API_BACKUP_BASE, "");
+        return v == null ? "" : v.trim();
+    }
+
+    public static String apiBackupModel(Context c) {
+        String v = sp(c).getString(K_API_BACKUP_MODEL, "");
+        return v == null ? "" : v.trim();
+    }
+
+    public static String apiBackupUrl(Context c) {
+        String base = apiBackupBase(c);
+        if (base.isEmpty()) return "";
+        return AiRouter.buildCompletionsUrl(base);
+    }
+
+    /** 读取备用 AI Key（仅从 Keystore AES-GCM 密文解密，异常或空值返回空串）。 */
+    public static String apiBackupKey(Context c) {
+        String enc = sp(c).getString(K_API_BACKUP_KEY_ENC, "");
+        if (enc == null || enc.isEmpty()) return "";
+        try {
+            return SecretStore.decrypt(c, enc).trim();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** 保存备用 AI Key（仅密文落盘；空字符串表示清除）。 */
+    public static boolean saveApiBackupKey(Context c, String key) {
+        String k = key == null ? "" : key.trim();
+        SharedPreferences p = sp(c);
+        if (k.isEmpty()) {
+            p.edit().remove(K_API_BACKUP_KEY_ENC).apply();
+            return true;
+        }
+        try {
+            String e = SecretStore.encrypt(c, k);
+            p.edit().putString(K_API_BACKUP_KEY_ENC, e).apply();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 快速判断主 AI Key 是否已配置（仅查 SharedPreferences 非空，不触发 Keystore 解密 IPC）。 */
+    public static boolean hasApiKey(Context c) {
+        SharedPreferences p = sp(c);
+        String enc = p.getString(K_API_KEY_ENC, "");
+        if (enc != null && !enc.trim().isEmpty()) return true;
+        String legacy = p.getString(K_API_KEY, "");
+        return legacy != null && !legacy.trim().isEmpty();
+    }
+
+    /** 快速判断备用 AI Key 是否已配置（仅查 SharedPreferences 密文非空，不触发 Keystore 解密 IPC）。 */
+    public static boolean hasBackupApiKey(Context c) {
+        String enc = sp(c).getString(K_API_BACKUP_KEY_ENC, "");
+        return enc != null && !enc.trim().isEmpty();
+    }
+
+    public static boolean hasValidBackupAi(Context c) {
+        return apiBackupEnabled(c)
+                && apiBackupBase(c).startsWith("https://")
+                && !apiBackupModel(c).isEmpty()
+                && !apiBackupKey(c).isEmpty();
     }
 
     /** 清掉 2.5.x 托管额度遗留的本机缓存（地址/激活码/额度/模式），只保留自带 API Key 配置。 */
@@ -245,6 +397,7 @@ public final class Prefs {
             o.put("aiUrl", apiUrl(c));
             o.put("aiModel", apiModel(c));
             o.put("useTiku", false);
+            o.put("quizCacheEnabled", quizCacheEnabled(c));
             o.put("reportUrl", "");
             return o.toString();
         } catch (Exception e) {

@@ -9,13 +9,18 @@ import org.json.JSONObject;
 
 import java.net.URI;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 现代 WebUI 桥接协调器：独立负责状态快照序列化（Native -> Web）与前端动作分发（Web -> Native），
  * 使 MainActivity 无需关心 JSON 协议细节。
  */
 final class ModernUiBridge {
+    private static final int MAX_CACHE_PREVIEW = 50;
+    private static final int MAX_REVIEW_PREVIEW = 120;
+
     private ModernUiBridge() {}
 
     interface Host {
@@ -36,6 +41,38 @@ final class ModernUiBridge {
         void onFeedback();
         void onCopyText(String label, String text);
         void onToast(String msg);
+
+        // 两级学习计划
+        StudyPlanManager getStudyPlan();
+        List<ChaoxingModels.Chapter> getCachedChapters(String courseKey);
+        boolean isCourseExpanded(String courseKey);
+        boolean isCourseLoading(String courseKey);
+        void onToggleCourseSelect(String courseKey);
+        void onExpandCourse(String courseKey);
+        void onToggleChapterSelect(String courseKey, String chapterId);
+        void onSelectAllPendingChapters(String courseKey);
+        void onClearCourseChapters(String courseKey);
+        void onMoveCourseOrder(String courseKey, int delta);
+        void onToggleSequentialUnlock(String courseKey, boolean enabled);
+
+        // AI 探测与更新检查
+        void onTestAi(String slot, String base, String model, String key);
+        void onCheckUpdate();
+        void onOpenExternalUrl(String url);
+
+        // 题库缓存、待复核队列与安全告警
+        List<ReviewQueueStore.ReviewItem> getReviewItems();
+        List<QuizCacheStore.Entry> getQuizCacheEntries(String query);
+        int getQuizCacheCount();
+        String getQuizCacheQuery();
+        void onSearchQuizCache(String query);
+        void onExportQuizCache();
+        void onImportQuizCache();
+        void onDeleteQuizCache(String fp);
+        void onClearQuizCache();
+        void onResolveReview(String id);
+        void onClearReview();
+        void onDismissCaptchaAlert();
     }
 
     static void dispatchAction(Context ctx, Host host, String action, String arg) {
@@ -50,6 +87,29 @@ final class ModernUiBridge {
             } catch (Throwable ignored) {}
         } else if ("toggleStudy".equals(action)) {
             host.onToggleStudy();
+        } else if ("toggleCourseSelect".equals(action)) {
+            host.onToggleCourseSelect(nonNull(arg));
+        } else if ("expandCourse".equals(action)) {
+            host.onExpandCourse(nonNull(arg));
+        } else if ("toggleChapterSelect".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                host.onToggleChapterSelect(j.optString("courseKey", ""), j.optString("chapterId", ""));
+            } catch (Throwable ignored) {}
+        } else if ("selectAllPendingChapters".equals(action)) {
+            host.onSelectAllPendingChapters(nonNull(arg));
+        } else if ("clearCourseChapters".equals(action)) {
+            host.onClearCourseChapters(nonNull(arg));
+        } else if ("moveCourseOrder".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                host.onMoveCourseOrder(j.optString("courseKey", ""), j.optInt("delta", 0));
+            } catch (Throwable ignored) {}
+        } else if ("toggleSequentialUnlock".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                host.onToggleSequentialUnlock(j.optString("courseKey", ""), j.optBoolean("enabled", false));
+            } catch (Throwable ignored) {}
         } else if ("setTheme".equals(action) && arg != null && !arg.isEmpty()) {
             Prefs.saveThemeId(ctx, arg);
             host.onThemeChanged();
@@ -65,6 +125,8 @@ final class ModernUiBridge {
                 else if ("autoSubmit".equals(k)) Prefs.sp(ctx).edit().putBoolean(Prefs.K_AUTO_SUBMIT, v).apply();
                 else if ("autoJump".equals(k)) Prefs.sp(ctx).edit().putBoolean(Prefs.K_AUTO_JUMP, v).apply();
                 else if ("haptics".equals(k)) Prefs.saveHaptics(ctx, v);
+                else if ("quizCacheEnabled".equals(k)) Prefs.saveQuizCacheEnabled(ctx, v);
+                else if ("backupApiEnabled".equals(k)) Prefs.saveApiBackupEnabled(ctx, v);
                 StudyWebService.applyLive(ctx);
             } catch (Throwable ignored) {}
         } else if ("setInt".equals(action)) {
@@ -78,6 +140,13 @@ final class ModernUiBridge {
                     Prefs.sp(ctx).edit().putInt(Prefs.K_SPEED, Math.max(100, Math.min(200, v))).apply();
                 }
                 StudyWebService.applyLive(ctx);
+            } catch (Throwable ignored) {}
+        } else if ("setGuard".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                if (j.has("wifiOnly")) Prefs.saveGuardWifiOnly(ctx, j.optBoolean("wifiOnly", false));
+                if (j.has("minBattery")) Prefs.saveGuardMinBattery(ctx, j.optInt("minBattery", 0));
+                if (j.has("timerMinutes")) Prefs.saveGuardTimerMinutes(ctx, j.optInt("timerMinutes", 0));
             } catch (Throwable ignored) {}
         } else if ("saveUserName".equals(action)) {
             Prefs.saveUserName(ctx, arg);
@@ -113,6 +182,77 @@ final class ModernUiBridge {
             Prefs.saveApiKey(ctx, "");
             StudyWebService.applyLive(ctx);
             host.onToast("已清除保存的 API Key");
+        } else if ("saveBackupApi".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                if (j.has("enabled")) {
+                    Prefs.saveApiBackupEnabled(ctx, j.optBoolean("enabled", false));
+                }
+                String base = j.optString("base", "").trim();
+                String model = j.optString("model", "").trim();
+                String key = j.optString("key", "").trim();
+                if (!base.isEmpty()) {
+                    URI u = new URI(base);
+                    if (!"https".equalsIgnoreCase(u.getScheme()) || u.getHost() == null) {
+                        host.onToast("安全限制：备用 API 地址必须为有效的 https:// 地址");
+                        return;
+                    }
+                    Prefs.sp(ctx).edit().putString(Prefs.K_API_BACKUP_BASE, base).apply();
+                } else if (j.has("base")) {
+                    Prefs.sp(ctx).edit().putString(Prefs.K_API_BACKUP_BASE, "").apply();
+                }
+                if (j.has("model")) {
+                    Prefs.sp(ctx).edit().putString(Prefs.K_API_BACKUP_MODEL, model).apply();
+                }
+                if (!key.isEmpty()) {
+                    boolean ok = Prefs.saveApiBackupKey(ctx, key);
+                    host.onToast(ok ? "备用 AI 源与加密 Key 已保存" : "备用 Key 加密保存失败");
+                } else {
+                    host.onToast("备用 AI 源配置已保存");
+                }
+                StudyWebService.applyLive(ctx);
+            } catch (Throwable t) {
+                host.onToast("备用 API 地址格式无效，请填写完整的 https:// 地址");
+            }
+        } else if ("clearBackupApiKey".equals(action)) {
+            Prefs.saveApiBackupKey(ctx, "");
+            StudyWebService.applyLive(ctx);
+            host.onToast("已清除保存的备用 API Key");
+        } else if ("testAi".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                host.onTestAi(
+                        j.optString("slot", "primary"),
+                        j.optString("base", ""),
+                        j.optString("model", ""),
+                        j.optString("key", "")
+                );
+            } catch (Throwable ignored) {}
+        } else if ("checkUpdate".equals(action)) {
+            host.onCheckUpdate();
+        } else if ("openExternalUrl".equals(action)) {
+            host.onOpenExternalUrl(nonNull(arg));
+        } else if ("exportQuizCache".equals(action)) {
+            host.onExportQuizCache();
+        } else if ("importQuizCache".equals(action)) {
+            host.onImportQuizCache();
+        } else if ("searchQuizCache".equals(action)) {
+            host.onSearchQuizCache(nonNull(arg));
+        } else if ("deleteQuizCache".equals(action)) {
+            host.onDeleteQuizCache(nonNull(arg));
+        } else if ("clearQuizCache".equals(action)) {
+            host.onClearQuizCache();
+        } else if ("resolveReview".equals(action)) {
+            host.onResolveReview(nonNull(arg));
+        } else if ("clearReview".equals(action)) {
+            host.onClearReview();
+        } else if ("dismissCaptchaAlert".equals(action)) {
+            host.onDismissCaptchaAlert();
+        } else if ("copyText".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                host.onCopyText(j.optString("label", "文本"), j.optString("text", ""));
+            } catch (Throwable ignored) {}
         } else if ("openOverlay".equals(action)) {
             host.onOpenOverlay();
         } else if ("openBattery".equals(action)) {
@@ -140,27 +280,129 @@ final class ModernUiBridge {
             o.put("running", StudyState.serviceRunning);
             o.put("loggedIn", host.isLoggedIn());
 
+            StudyPlanManager plan = host.getStudyPlan();
+            if (plan == null) plan = new StudyPlanManager();
+            List<StudyPlanManager.CourseSelection> planItems = plan.items();
+
             ChaoxingModels.Course sel = host.getSelectedCourse();
             String summary = host.getChapterSummary();
-            String courseTxt = sel != null
-                    ? (sel.title + (summary.isEmpty() ? "" : " · " + summary))
-                    : (host.isLoggedIn() ? "已登录 · 请在下方选择课程" : "尚未登录 · 请点击「扫码登录」");
+            String courseTxt;
+            if (StudyState.serviceRunning && !nonNull(StudyState.courseTitle).isEmpty()) {
+                courseTxt = StudyState.courseTitle
+                        + (nonNull(StudyState.chapterTitle).isEmpty() ? "" : " · " + StudyState.chapterTitle);
+            } else if (!plan.isEmpty()) {
+                StudyPlanManager.CourseSelection curPlan = plan.current();
+                if (curPlan == null && !planItems.isEmpty()) curPlan = planItems.get(0);
+                if (plan.size() > 1) {
+                    courseTxt = "已勾选 " + plan.size() + " 门课程 · 队列首课：" + (curPlan != null ? curPlan.title : "");
+                } else {
+                    courseTxt = (curPlan != null ? curPlan.title : "")
+                            + (summary.isEmpty() ? " · 已加入学习计划" : " · " + summary);
+                }
+            } else if (sel != null) {
+                courseTxt = sel.title + (summary.isEmpty() ? "" : " · " + summary);
+            } else {
+                courseTxt = host.isLoggedIn() ? "已登录 · 请在下方勾选课程或展开章节" : "尚未登录 · 请点击「扫码登录」";
+            }
             o.put("course", courseTxt);
-            o.put("chapterHint", host.getChapterHint());
-            o.put("courseTitle", StudyState.courseTitle != null && !StudyState.courseTitle.isEmpty()
+            o.put("chapterHint", nonNull(host.getChapterHint()));
+            o.put("courseTitle", !nonNull(StudyState.courseTitle).isEmpty()
                     ? StudyState.courseTitle : (sel != null ? sel.title : ""));
-            o.put("chapterTitle", StudyState.chapterTitle != null ? StudyState.chapterTitle : "");
+            o.put("chapterTitle", nonNull(StudyState.chapterTitle));
 
+            // v3 实时队列、护栏与安全验证状态
+            o.put("queueProgress", nonNull(StudyState.queueProgress));
+            o.put("guardPauseReason", nonNull(StudyState.guardPauseReason));
+            o.put("timerRemainingSec", StudyState.timerRemainingSec);
+            o.put("captchaAlert", StudyState.captchaAlert);
+            o.put("captchaDetail", nonNull(StudyState.captchaDetail));
+            o.put("currentCourseKey", nonNull(StudyState.currentCourseKey));
+            o.put("currentChapterId", nonNull(StudyState.currentChapterId));
+
+            // 学习计划摘要
+            JSONObject planSummary = new JSONObject();
+            planSummary.put("selectedCourseCount", plan.size());
+            planSummary.put("currentIndex", plan.currentIndex());
+            StudyPlanManager.CourseSelection curSel = plan.current();
+            planSummary.put("currentCourseTitle", curSel != null ? nonNull(curSel.title) : "");
+            o.put("planSummary", planSummary);
+
+            // 两级课程与章节树
             List<ChaoxingModels.Course> courses = host.getCourses();
+            if (courses == null) courses = Collections.emptyList();
             JSONArray cArr = new JSONArray();
             int selIdx = -1;
             for (int i = 0; i < courses.size(); i++) {
                 ChaoxingModels.Course c = courses.get(i);
+                String key = c.key();
+                StudyPlanManager.CourseSelection ps = plan.get(key);
+                List<ChaoxingModels.Chapter> cached = host.getCachedChapters(key);
+                boolean expanded = host.isCourseExpanded(key);
+                boolean loading = host.isCourseLoading(key);
+                boolean chaptersLoaded = cached != null;
+
+                int orderIdx = -1;
+                for (int pi = 0; pi < planItems.size(); pi++) {
+                    if (key.equals(planItems.get(pi).courseKey)) {
+                        orderIdx = pi;
+                        break;
+                    }
+                }
+
+                boolean hasLocked = false;
+                if (cached != null) {
+                    for (ChaoxingModels.Chapter ch : cached) {
+                        if (ch != null && ch.unlock) {
+                            hasLocked = true;
+                            break;
+                        }
+                    }
+                }
+
                 JSONObject co = new JSONObject();
-                co.put("title", c.title);
-                co.put("teacher", c.teacher);
+                co.put("title", nonNull(c.title));
+                co.put("teacher", nonNull(c.teacher));
+                co.put("courseKey", key);
+                co.put("selected", ps != null);
+                co.put("selectionMode", ps != null ? nonNull(ps.selectionMode) : "");
+                co.put("checkState", plan.checkStateFor(key, cached));
+                co.put("selectedCount", plan.selectedChapterCountFor(key, cached));
+                co.put("orderIndex", orderIdx);
+                co.put("sequentialUnlock", plan.isSequentialUnlock(key));
+                co.put("hasLockedChapters", hasLocked);
+                co.put("expanded", expanded);
+                co.put("loadingChapters", loading);
+                co.put("chaptersLoaded", chaptersLoaded);
+
+                // 仅在展开时附带章节数组，保持每秒同步的状态 JSON 紧凑
+                if (expanded && cached != null) {
+                    JSONArray chArr = new JSONArray();
+                    Set<String> customIds = (ps != null && StudyPlanManager.MODE_CUSTOM.equals(ps.selectionMode))
+                            ? ps.selectedChapterIdSet() : Collections.<String>emptySet();
+                    boolean allPending = ps != null && StudyPlanManager.MODE_ALL_PENDING.equals(ps.selectionMode);
+                    for (ChaoxingModels.Chapter ch : cached) {
+                        if (ch == null) continue;
+                        boolean chSelected;
+                        if (ch.unlock || ps == null) {
+                            chSelected = false;
+                        } else if (allPending) {
+                            chSelected = !ch.finished;
+                        } else {
+                            chSelected = customIds.contains(ch.id);
+                        }
+                        JSONObject cho = new JSONObject();
+                        cho.put("id", nonNull(ch.id));
+                        cho.put("title", nonNull(ch.title));
+                        cho.put("finished", ch.finished);
+                        cho.put("unlock", ch.unlock);
+                        cho.put("selected", chSelected);
+                        chArr.put(cho);
+                    }
+                    co.put("chapters", chArr);
+                }
+
                 cArr.put(co);
-                if (sel != null && sel.key().equals(c.key())) selIdx = i;
+                if (sel != null && sel.key().equals(key)) selIdx = i;
             }
             o.put("courses", cArr);
             o.put("selectedCourseIdx", selIdx);
@@ -172,8 +414,8 @@ final class ModernUiBridge {
             }
             o.put("progress", Math.max(0, Math.min(100, pct)));
             o.put("speed", Prefs.speedPercent(ctx));
-            o.put("version", host.getVersionName());
-            o.put("device", StudyState.deviceLine != null ? StudyState.deviceLine : "Android");
+            o.put("version", nonNull(host.getVersionName()));
+            o.put("device", !nonNull(StudyState.deviceLine).isEmpty() ? StudyState.deviceLine : "Android");
 
             List<String> logList = StudyState.logs();
             StringBuilder logSb = new StringBuilder();
@@ -225,12 +467,85 @@ final class ModernUiBridge {
             o.put("autoJump", Prefs.autoJump(ctx));
             o.put("haptics", Prefs.hapticsEnabled(ctx));
             o.put("threshold", Prefs.threshold(ctx));
+
+            // 主 AI 源与备用 AI 源（绝不下发明文 Key，仅下发非阻塞布尔存在标记）
             o.put("apiBase", Prefs.apiBase(ctx));
             o.put("apiModel", Prefs.apiModel(ctx));
-            o.put("hasApiKey", !Prefs.apiKey(ctx).isEmpty());
+            o.put("hasApiKey", Prefs.hasApiKey(ctx));
+            o.put("backupApiEnabled", Prefs.apiBackupEnabled(ctx));
+            o.put("backupApiBase", Prefs.apiBackupBase(ctx));
+            o.put("backupApiModel", Prefs.apiBackupModel(ctx));
+            o.put("hasBackupApiKey", Prefs.hasBackupApiKey(ctx));
+
+            // 挂机护栏与本地题库开关
+            o.put("guardWifiOnly", Prefs.guardWifiOnly(ctx));
+            o.put("guardMinBattery", Prefs.guardMinBattery(ctx));
+            o.put("guardTimerMinutes", Prefs.guardTimerMinutes(ctx));
+            o.put("quizCacheEnabled", Prefs.quizCacheEnabled(ctx));
+
+            // 待复核队列（精简序列化）
+            List<ReviewQueueStore.ReviewItem> reviewItems = host.getReviewItems();
+            if (reviewItems == null) reviewItems = Collections.emptyList();
+            o.put("reviewCount", reviewItems.size());
+            JSONArray rvArr = new JSONArray();
+            int rvLimit = Math.min(reviewItems.size(), MAX_REVIEW_PREVIEW);
+            for (int i = 0; i < rvLimit; i++) {
+                ReviewQueueStore.ReviewItem it = reviewItems.get(i);
+                if (it == null) continue;
+                JSONObject ro = new JSONObject();
+                ro.put("id", nonNull(it.id));
+                ro.put("fp", nonNull(it.fp));
+                ro.put("courseTitle", nonNull(it.courseTitle));
+                ro.put("chapterTitle", nonNull(it.chapterTitle));
+                ro.put("type", nonNull(it.type));
+                ro.put("stem", nonNull(it.stem));
+                JSONArray optArr = new JSONArray();
+                if (it.options != null) {
+                    for (String opt : it.options) optArr.put(nonNull(opt));
+                }
+                ro.put("options", optArr);
+                ro.put("aiAnswer", nonNull(it.aiAnswer));
+                ro.put("confidence", it.confidence);
+                ro.put("reason", nonNull(it.reason));
+                ro.put("createdAt", it.createdAt);
+                rvArr.put(ro);
+            }
+            o.put("reviewItems", rvArr);
+
+            // 本地题库检索结果（前 50 条）
+            String cacheQuery = nonNull(host.getQuizCacheQuery());
+            List<QuizCacheStore.Entry> cacheEntries = host.getQuizCacheEntries(cacheQuery);
+            if (cacheEntries == null) cacheEntries = Collections.emptyList();
+            o.put("quizCacheCount", host.getQuizCacheCount());
+            o.put("quizCacheQuery", cacheQuery);
+            JSONArray qcArr = new JSONArray();
+            int qcLimit = Math.min(cacheEntries.size(), MAX_CACHE_PREVIEW);
+            for (int i = 0; i < qcLimit; i++) {
+                QuizCacheStore.Entry e = cacheEntries.get(i);
+                if (e == null) continue;
+                JSONObject eo = new JSONObject();
+                eo.put("fp", nonNull(e.fp));
+                eo.put("type", nonNull(e.type));
+                eo.put("stem", nonNull(e.stem));
+                JSONArray ansArr = new JSONArray();
+                if (e.answer != null) {
+                    for (String a : e.answer) ansArr.put(nonNull(a));
+                }
+                eo.put("answer", ansArr);
+                eo.put("confidence", e.confidence);
+                eo.put("hits", e.hits);
+                eo.put("updatedAt", e.updatedAt);
+                qcArr.put(eo);
+            }
+            o.put("quizCacheEntries", qcArr);
+
             return o;
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    private static String nonNull(String s) {
+        return s == null ? "" : s;
     }
 }

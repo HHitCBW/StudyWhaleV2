@@ -55,6 +55,7 @@
     aiUrl: 'https://api.deepseek.com/v1/chat/completions',
     aiModel: 'deepseek-reasoner',
     useTiku: false,         // 免费题库站(已停止免费,默认关闭,纯 AI 答题)
+    quizCacheEnabled: true, // 本地智能题库缓存开关(由原生宿主同步)
     reportUrl: '',          // 状态上报地址(调试用,留空=关闭);如 http://127.0.0.1:8790/report
   };
 
@@ -121,6 +122,29 @@
   }
 
   // [StudyWhale] 允许 Android 宿主动态调整配置（门槛/AI Key 等），无需重载页面
+  let GUARD_PAUSED = false;
+  let GUARD_PAUSE_REASON = '';
+  let activeVideoPlayer = null;
+  let activeAudioEl = null;
+
+  function collectMediaElements(rootWin, depth, out) {
+    const res = out || { videos: [], audios: [] };
+    if (!rootWin || (depth || 0) > 3) return res;
+    try {
+      const doc = rootWin.document;
+      if (!doc) return res;
+      Array.from(doc.querySelectorAll('video')).forEach((v) => res.videos.push(v));
+      Array.from(doc.querySelectorAll('audio')).forEach((a) => res.audios.push(a));
+      const frames = Array.from(doc.querySelectorAll('iframe'));
+      for (let i = 0; i < frames.length; i++) {
+        try {
+          if (frames[i].contentWindow) collectMediaElements(frames[i].contentWindow, (depth || 0) + 1, res);
+        } catch (e) { /* 跨域忽略 */ }
+      }
+    } catch (e) { /* ignore */ }
+    return res;
+  }
+
   try {
     window.__cxGetConfig = function () { return CONFIG; };
     window.__cxApplyConfig = function (patch) {
@@ -130,6 +154,35 @@
         delete cleanPatch.configVersion;
         Object.assign(CONFIG, cleanPatch);
         saveConfig(CONFIG);
+      } catch (e) {}
+    };
+    // [StudyWhale] 原生挂机护栏/安全验证暂停与恢复钩子
+    window.__cxGuardPause = function (paused, reason) {
+      try {
+        GUARD_PAUSED = !!paused;
+        GUARD_PAUSE_REASON = GUARD_PAUSED ? String(reason || '') : '';
+        const media = collectMediaElements(window, 0);
+        if (GUARD_PAUSED) {
+          try { if (activeVideoPlayer && typeof activeVideoPlayer.pause === 'function') activeVideoPlayer.pause(); } catch (e) {}
+          try { if (activeAudioEl && typeof activeAudioEl.pause === 'function') activeAudioEl.pause(); } catch (e) {}
+          media.videos.forEach((v) => { try { if (typeof v.pause === 'function') v.pause(); } catch (e) {} });
+          media.audios.forEach((a) => { try { if (typeof a.pause === 'function') a.pause(); } catch (e) {} });
+          log('⏸ 护栏已暂停播放' + (GUARD_PAUSE_REASON ? '（' + GUARD_PAUSE_REASON + '）' : ''), 'warn');
+        } else if (!PAUSED) {
+          let resumed = false;
+          if (activeVideoPlayer && typeof activeVideoPlayer.play === 'function') {
+            try { activeVideoPlayer.play(); resumed = true; } catch (e) {}
+          }
+          if (activeAudioEl && typeof activeAudioEl.play === 'function') {
+            try { const r = activeAudioEl.play(); if (r && typeof r.catch === 'function') r.catch(() => {}); resumed = true; } catch (e) {}
+          }
+          if (!resumed) {
+            media.videos.forEach((v) => {
+              try { if (typeof v.play === 'function' && !v.ended) { const r = v.play(); if (r && typeof r.catch === 'function') r.catch(() => {}); } } catch (e) {}
+            });
+          }
+          log('▶ 护栏条件恢复，继续播放', 'ok');
+        }
       } catch (e) {}
     };
   } catch (e) {}
@@ -278,7 +331,13 @@
 
   function setStatus(text) {
     if (!isCtrlAlive()) return;
-    try { if (typeof AndroidBridge !== 'undefined' && AndroidBridge.studyStatus) AndroidBridge.studyStatus(String(text)); } catch (e) {}
+    try {
+      if (typeof window !== 'undefined' && window.__cxBridge && typeof window.__cxBridge.status === 'function') {
+        window.__cxBridge.status(String(text));
+      } else if (typeof AndroidBridge !== 'undefined' && AndroidBridge.studyStatus) {
+        AndroidBridge.studyStatus(String(text));
+      }
+    } catch (e) {}
     const el = document.getElementById('cxStatus');
     if (el) el.textContent = text;
     // 状态文字右侧按钮:工作中(未暂停)→ 停止;待机/已暂停 → 开始
@@ -287,7 +346,13 @@
   }
 
   function log(msg, level = 'info') {
-    try { if (typeof AndroidBridge !== 'undefined' && AndroidBridge.studyLog) AndroidBridge.studyLog(String(msg), String(level)); } catch (e) {}
+    try {
+      if (typeof window !== 'undefined' && window.__cxBridge && typeof window.__cxBridge.log === 'function') {
+        window.__cxBridge.log(String(msg), String(level));
+      } else if (typeof AndroidBridge !== 'undefined' && AndroidBridge.studyLog) {
+        AndroidBridge.studyLog(String(msg), String(level));
+      }
+    } catch (e) {}
     const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
     const line = `[${time}] ${msg}`;
     const color = level === 'ok' ? '#7ee787' : level === 'warn' ? '#f0b72f' : level === 'err' ? '#f85149' : '#58a6ff';
@@ -626,6 +691,474 @@
     });
   }
 
+  /* ==================== v3 题库指纹、缓存、复核与安全感知 ==================== */
+  const OBJECTIVE_QUESTION_TYPES = new Set(['0', '1', '2', '3']);
+  const SUBJECTIVE_QUESTION_TYPES = new Set(['4', '5', '6', '7', '9']);
+  const FP_PREFIX_RE = /^(?:(?:\d+[.、):]\s*)|(?:[[(【]?(?:单选题?|多选题?|判断题?|填空题?|简答题?|论述题?)[\])】]?\s*))/;
+  const FP_OPT_PREFIX_RE = /^(?:[([【]?[A-Ha-h][\])】]?[.、):\s]\s*)/;
+  const CAPTCHA_TEXT_RE = /请完成安全验证|向右拖动滑块|点击完成验证|滑动拼图/;
+  let captchaReportedForPage = false;
+
+  const SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+
+  // 纯 JS UTF-8 编码 + SHA-256 前 16 字节（32 位小写十六进制），兼容所有 WebView 与离线沙盒
+  function utf8EncodeBytes(str) {
+    const bytes = [];
+    const s = String(str == null ? '' : str);
+    for (let i = 0; i < s.length; i++) {
+      let code = s.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+        const next = s.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+          i++;
+        }
+      }
+      if (code <= 0x7f) {
+        bytes.push(code);
+      } else if (code <= 0x7ff) {
+        bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+      } else if (code <= 0xffff) {
+        bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+      } else {
+        bytes.push(
+          0xf0 | (code >> 18),
+          0x80 | ((code >> 12) & 0x3f),
+          0x80 | ((code >> 6) & 0x3f),
+          0x80 | (code & 0x3f)
+        );
+      }
+    }
+    return bytes;
+  }
+
+  function sha256Hex32(str) {
+    const bytes = utf8EncodeBytes(str);
+    const bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while ((bytes.length % 64) !== 56) bytes.push(0);
+    const hiLen = Math.floor(bitLen / 0x100000000);
+    const loLen = bitLen >>> 0;
+    bytes.push(
+      (hiLen >>> 24) & 0xff, (hiLen >>> 16) & 0xff, (hiLen >>> 8) & 0xff, hiLen & 0xff,
+      (loLen >>> 24) & 0xff, (loLen >>> 16) & 0xff, (loLen >>> 8) & 0xff, loLen & 0xff
+    );
+
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const w = new Array(64);
+    const rotr = (x, n) => ((x >>> n) | (x << (32 - n))) >>> 0;
+
+    for (let off = 0; off < bytes.length; off += 64) {
+      for (let i = 0; i < 16; i++) {
+        const j = off + i * 4;
+        w[i] = (((bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3]) >>> 0);
+      }
+      for (let i = 16; i < 64; i++) {
+        const s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+        const s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+        const ch = ((e & f) ^ ((~e >>> 0) & g)) >>> 0;
+        const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+        const S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+        const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+        const t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0;
+        d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+
+    const words = [h0, h1, h2, h3];
+    let hex = '';
+    for (let i = 0; i < words.length; i++) {
+      hex += ('00000000' + words[i].toString(16)).slice(-8);
+    }
+    return hex;
+  }
+
+  function mapQuestionType(rawType) {
+    if (rawType == null) return '';
+    const t = String(rawType).trim().toLowerCase();
+    if (t === '0' || t === 'single') return 'single';
+    if (t === '1' || t === 'multiple') return 'multiple';
+    if (t === '2' || t === 'fill') return 'fill';
+    if (t === '3' || t === 'judge') return 'judge';
+    if (t === '4' || t === '5' || t === '6' || t === '7' || t === '9' || t === 'subjective') return 'subjective';
+    return '';
+  }
+
+  function toHalfWidth(s) {
+    if (!s) return '';
+    const str = String(s);
+    let out = '';
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code === 0x3000) out += ' ';
+      else if (code >= 0xff01 && code <= 0xff5e) out += String.fromCharCode(code - 0xfee0);
+      else out += str.charAt(i);
+    }
+    return out;
+  }
+
+  function normalizeQuizText(s) {
+    if (s == null) return '';
+    let cur = toHalfWidth(String(s)).trim();
+    while (cur.length > 0) {
+      const m = FP_PREFIX_RE.exec(cur);
+      if (!m || m[0].length === 0) break;
+      cur = cur.slice(m[0].length);
+    }
+    return cur.replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function stripOptionPrefix(opt) {
+    if (opt == null) return '';
+    let cur = toHalfWidth(String(opt)).trim();
+    const m = FP_OPT_PREFIX_RE.exec(cur);
+    if (m && m[0].length > 0) cur = cur.slice(m[0].length);
+    return cur.trim();
+  }
+
+  // 与 Java QuizCacheStore.fingerprint 逐字节一致
+  function normalizeQuestionFingerprint(rawType, stem, options) {
+    const type = mapQuestionType(rawType);
+    const normStem = normalizeQuizText(stem);
+    let joinedOptions = '';
+    if (Array.isArray(options) && (type === 'single' || type === 'multiple')) {
+      const normOpts = [];
+      for (let i = 0; i < options.length; i++) {
+        if (options[i] == null) continue;
+        const cleaned = normalizeQuizText(stripOptionPrefix(options[i]));
+        if (cleaned) normOpts.push(cleaned);
+      }
+      normOpts.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      if (normOpts.length) joinedOptions = normOpts.join('\u001f');
+    }
+    return sha256Hex32(`${type}|${normStem}|${joinedOptions}`);
+  }
+
+  function notifyQuizActivity() {
+    try {
+      if (typeof window !== 'undefined' && window.__cxBridge && typeof window.__cxBridge.quizActivity === 'function') {
+        window.__cxBridge.quizActivity();
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function lookupQuizCache(fp) {
+    return new Promise((resolve) => {
+      try {
+        const bridge = typeof window !== 'undefined' ? window.__cxBridge : null;
+        if (!CONFIG.quizCacheEnabled || !bridge || typeof bridge.cacheLookup !== 'function' || !fp) {
+          resolve(null);
+          return;
+        }
+        let settled = false;
+        let timer = null;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) { try { clearTimeout(timer); } catch (e) {} timer = null; }
+          let parsed = val;
+          if (typeof parsed === 'string') {
+            try { parsed = parsed ? JSON.parse(parsed) : null; } catch (e) { parsed = null; }
+          }
+          resolve(parsed && typeof parsed === 'object' ? parsed : null);
+        };
+        timer = setTimeout(() => finish(null), 3000);
+        if (bridge.cacheLookup.length >= 2) {
+          const ret = bridge.cacheLookup(fp, finish);
+          if (ret && typeof ret.then === 'function') ret.then(finish, () => finish(null));
+        } else {
+          const ret = bridge.cacheLookup(fp);
+          if (ret && typeof ret.then === 'function') ret.then(finish, () => finish(null));
+          else finish(ret);
+        }
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+
+  // 将缓存条目安全映射为当前页面答案（选择题严格按规范化选项文本匹配，严禁按字母盲填）
+  function resolveCachedAnswerForQuestion(q, entry) {
+    if (!q || !entry || typeof entry !== 'object') return null;
+    const typeStr = String(q.type);
+    const semType = mapQuestionType(typeStr);
+    if (!OBJECTIVE_QUESTION_TYPES.has(typeStr) || !semType) return null;
+    if (entry.type && mapQuestionType(entry.type) !== semType) return null;
+    if (!Array.isArray(entry.answer) || !entry.answer.length) return null;
+
+    const conf = (typeof entry.confidence === 'number' && Number.isFinite(entry.confidence))
+      ? Math.max(0, Math.min(1, entry.confidence))
+      : 0;
+
+    if (semType === 'single' || semType === 'multiple') {
+      const pageOpts = Array.isArray(q.options) ? q.options : [];
+      if (!pageOpts.length) return null;
+      const normPageOpts = pageOpts.map((o) => normalizeQuizText(stripOptionPrefix(o)));
+      const wantNorms = [];
+      for (let i = 0; i < entry.answer.length; i++) {
+        const raw = entry.answer[i];
+        if (raw == null) return null;
+        // 缓存中存储的选择题答案已在入库时剥离过一次前缀，此处严禁再次调用 stripOptionPrefix（防止 "A tree" 被误剥离为 "tree"）
+        const normA = normalizeQuizText(raw);
+        if (!normA) return null;
+        if (!wantNorms.includes(normA)) wantNorms.push(normA);
+      }
+      if (!wantNorms.length) return null;
+      if (semType === 'single' && wantNorms.length !== 1) return null;
+
+      const matchedLetters = [];
+      for (let i = 0; i < wantNorms.length; i++) {
+        const target = wantNorms[i];
+        const hitIdx = normPageOpts.indexOf(target);
+        if (hitIdx < 0) return null; // 任一缓存选项文本在当前页面未命中 -> 视为 miss 回退 AI
+        const letter = String.fromCharCode(65 + hitIdx);
+        if (!matchedLetters.includes(letter)) matchedLetters.push(letter);
+      }
+      if (semType === 'single' && matchedLetters.length !== 1) return null;
+      if (semType === 'multiple' && matchedLetters.length !== wantNorms.length) return null;
+      matchedLetters.confidence = conf;
+      matchedLetters.fromCache = true;
+      return matchedLetters;
+    }
+
+    if (semType === 'judge') {
+      const wantTrue = parseJudgeIntent(entry.answer);
+      if (wantTrue === null) return null;
+      const out = [wantTrue ? '正确' : '错误'];
+      out.confidence = conf;
+      out.fromCache = true;
+      return out;
+    }
+
+    if (semType === 'fill') {
+      const out = filterAnswers(entry.answer);
+      if (!out.length) return null;
+      if (q.blankCount && q.blankCount > 1 && out.length !== q.blankCount) return null;
+      out.confidence = conf;
+      out.fromCache = true;
+      return out;
+    }
+    return null;
+  }
+
+  function maybeCacheVerifiedObjectiveAnswer(q, answers, qConf, verify, hasUnresolvedEncryption, writeCtx) {
+    if (!CONFIG.quizCacheEnabled) return false;
+    const bridge = typeof window !== 'undefined' ? window.__cxBridge : null;
+    if (!bridge || typeof bridge.cachePut !== 'function') return false;
+    if (!q || hasUnresolvedEncryption || !verify || !verify.verified) return false;
+    if (answers && answers.fromCache) return false;
+    if (writeCtx && writeCtx.deliberateError) return false;
+    const typeStr = String(q.type);
+    const semType = mapQuestionType(typeStr);
+    if (!OBJECTIVE_QUESTION_TYPES.has(typeStr) || !semType) return false;
+    const minCacheConf = Math.max(0.85, Number(CONFIG.minAccuracy) || 0);
+    if (typeof qConf !== 'number' || !Number.isFinite(qConf) || qConf + 1e-9 < minCacheConf) return false;
+
+    const fp = normalizeQuestionFingerprint(typeStr, q.question, q.options);
+    if (!fp) return false;
+
+    let storedOptions = [];
+    let storedAnswer = [];
+    if (semType === 'single' || semType === 'multiple') {
+      const rawOpts = Array.isArray(q.options) ? q.options : [];
+      storedOptions = rawOpts.map((o) => stripOptionPrefix(o)).filter(Boolean);
+      const idxs = (writeCtx && Array.isArray(writeCtx.expectedChoiceIdx) && writeCtx.expectedChoiceIdx.length)
+        ? writeCtx.expectedChoiceIdx
+        : matchAnswer(answers, rawOpts);
+      storedAnswer = idxs
+        .map((i) => (rawOpts[i] != null ? stripOptionPrefix(rawOpts[i]) : ''))
+        .filter(Boolean);
+      if (!storedAnswer.length) return false;
+    } else if (semType === 'judge') {
+      const wantTrue = (writeCtx && typeof writeCtx.expectedJudgeTrue === 'boolean')
+        ? writeCtx.expectedJudgeTrue
+        : parseJudgeIntent(answers);
+      if (wantTrue === null) return false;
+      storedAnswer = [wantTrue ? '正确' : '错误'];
+    } else if (semType === 'fill') {
+      storedAnswer = (writeCtx && Array.isArray(writeCtx.expectedTextSlots) && writeCtx.expectedTextSlots.length)
+        ? writeCtx.expectedTextSlots.map((s) => String(s).trim()).filter(Boolean)
+        : filterAnswers(answers);
+      if (!storedAnswer.length) return false;
+    } else {
+      return false;
+    }
+
+    try {
+      bridge.cachePut({
+        fp,
+        type: semType,
+        stem: String(q.question || '').trim(),
+        options: storedOptions,
+        answer: storedAnswer,
+        confidence: qConf,
+        updatedAt: Date.now()
+      });
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function formatAnswerForReview(q, answers) {
+    if (!Array.isArray(answers) || !answers.length) return '';
+    const typeStr = q ? String(q.type) : '';
+    if (typeStr === '2') return answers.join(' | ');
+    if (typeStr === '1') return answers.join('');
+    return answers.join(' / ');
+  }
+
+  function buildReviewPayload(q, answers, qConf, reason, fallbackEl) {
+    if (q && q.question) {
+      const typeStr = String(q.type || '');
+      const semType = mapQuestionType(typeStr) || typeStr || 'unknown';
+      return {
+        fp: normalizeQuestionFingerprint(typeStr, q.question, q.options),
+        type: semType,
+        stem: String(q.question).trim(),
+        options: Array.isArray(q.options) ? q.options.slice() : [],
+        aiAnswer: formatAnswerForReview(q, answers),
+        confidence: (typeof qConf === 'number' && Number.isFinite(qConf)) ? Math.max(0, Math.min(1, qConf)) : 0,
+        reason: String(reason || ''),
+        createdAt: Date.now()
+      };
+    }
+    const rawStem = clean(fallbackEl ? (fallbackEl.textContent || '') : '').slice(0, 200) || '(题目解析失败)';
+    return {
+      fp: sha256Hex32('unknown|' + normalizeQuizText(rawStem) + '|'),
+      type: 'unknown',
+      stem: rawStem,
+      options: [],
+      aiAnswer: '',
+      confidence: 0,
+      reason: String(reason || 'unparsed'),
+      createdAt: Date.now()
+    };
+  }
+
+  function reportReviewItems(items) {
+    if (!Array.isArray(items) || !items.length) return;
+    const bridge = typeof window !== 'undefined' ? window.__cxBridge : null;
+    if (!bridge || typeof bridge.recordReview !== 'function') return;
+    for (let i = 0; i < items.length; i++) {
+      try { bridge.recordReview(items[i]); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function collectVisibleTextExcludingHelper(node, out) {
+    if (!node || !isVisible(node)) return;
+    if (isInsideHelperPanel(node)) return;
+    const kids = node.children || [];
+    if (!kids.length) {
+      const txt = String(node.textContent || '').trim();
+      if (txt) out.push(txt);
+      return;
+    }
+    if (node.childNodes && node.childNodes.length) {
+      for (let i = 0; i < node.childNodes.length; i++) {
+        const cn = node.childNodes[i];
+        if (cn && cn.nodeType === 3) {
+          const t = String(cn.nodeValue || cn.textContent || '').trim();
+          if (t) out.push(t);
+        }
+      }
+    } else if (node._text && String(node._text).trim()) {
+      out.push(String(node._text).trim());
+    }
+    for (let i = 0; i < kids.length; i++) {
+      collectVisibleTextExcludingHelper(kids[i], out);
+    }
+  }
+
+  // 安全验证 / 滑块检测（每页仅上报一次，忽略隐藏元素与脚本自身日志面板）
+  function detectCaptchaOnPage(wins) {
+    const list = Array.from(new Set((Array.isArray(wins) && wins.length ? wins : [window]).filter((w) => w && w.document)));
+    let detail = '';
+    for (let i = 0; i < list.length && !detail; i++) {
+      const doc = list[i].document;
+      try {
+        const capNodes = Array.from(doc.querySelectorAll('#captcha, .cx_captcha, .yidun_popup'));
+        for (let j = 0; j < capNodes.length; j++) {
+          const n = capNodes[j];
+          if (!isInsideHelperPanel(n) && isVisible(n)) {
+            detail = clean(n.textContent || '').slice(0, 60) || n.id || n.className || 'captcha_element';
+            break;
+          }
+        }
+      } catch (e) { /* ignore */ }
+      if (detail) break;
+      try {
+        if (doc.body && isVisible(doc.body)) {
+          const parts = [];
+          collectVisibleTextExcludingHelper(doc.body, parts);
+          const visibleText = parts.join(' ');
+          const m = CAPTCHA_TEXT_RE.exec(visibleText);
+          if (m) detail = m[0];
+        }
+      } catch (e) { /* ignore */ }
+    }
+    if (!detail) return '';
+    if (!captchaReportedForPage) {
+      captchaReportedForPage = true;
+      log('🛑 检测到安全验证/滑块，已上报宿主暂停播放：' + detail, 'warn');
+      try {
+        if (typeof window !== 'undefined' && window.__cxBridge && typeof window.__cxBridge.captchaDetected === 'function') {
+          window.__cxBridge.captchaDetected(detail);
+        }
+      } catch (e) { /* ignore */ }
+    }
+    return detail;
+  }
+
+  function extractCurrentChapterId() {
+    try {
+      const href = String(location.href || '');
+      const m = href.match(/[?&#](?:chapterId|knowledgeid|chapterid)=([^&#]+)/i);
+      if (m && m[1]) return decodeURIComponent(m[1]).trim();
+    } catch (e) { /* ignore */ }
+    try {
+      const inp = document.querySelector('input[name="chapterId"], input#chapterId');
+      if (inp && inp.value) return String(inp.value).trim();
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  function finishChapterOrJumpNext(reason) {
+    if (!CONFIG.autoJump) return false;
+    const bridge = typeof window !== 'undefined' ? window.__cxBridge : null;
+    const useNativePlan = typeof window === 'undefined' || window.__cxPlanMode !== false;
+    if (bridge && typeof bridge.chapterFinished === 'function' && useNativePlan) {
+      const cid = extractCurrentChapterId();
+      try { bridge.chapterFinished(cid, String(reason || 'tasks_done')); } catch (e) { /* ignore */ }
+      log('→ 本章任务已完成，已通知宿主切换下一节', 'ok');
+      return true;
+    }
+    if (clickNextSection()) {
+      log('→ 切换到下一节', 'ok');
+      return true;
+    }
+    log('未找到"下一节"按钮(可能已是最后一节)', 'warn');
+    return false;
+  }
+
   /* ==================== 答案通道 ==================== */
   // 免费题库站(协议参考社区成熟脚本,无 token 时部分接口仍返回免费额度答案)
   async function channelTikuHai(q) {
@@ -678,6 +1211,7 @@
   }
   function channelAI(q) {
     return new Promise((resolve) => {
+      notifyQuizActivity();
       const reqCfgVer = configVersion;
       if (Date.now() < aiCooldownUntil) {
         if (!aiCooldownWarned) {
@@ -749,7 +1283,14 @@
             done([], '解析失败: ' + (e.message || e));
           }
         },
-        onerror: () => { done([], '网络错误'); },
+        onerror: (err) => {
+          if (err && err.error === 'paused_no_wifi') {
+            log('AI 请求因无 Wi-Fi 护栏暂停，未计入失败次数', 'warn');
+            resolve({ form: 'AI', answer: [] });
+            return;
+          }
+          done([], '网络错误');
+        },
         ontimeout: () => { done([], '超时(30s)'); }
       });
     });
@@ -834,7 +1375,16 @@
       .filter((a) => a && a !== '暂无答案' && a !== '略' && !/(付费|购买|卡密|升级|公众号|扫码|微信)/.test(a));
   }
   let aiKeyWarned = false;
-  async function getAnswers(q) {
+  async function getAnswers(q, opts = {}) {
+    if (q && !opts.skipCache && CONFIG.quizCacheEnabled && OBJECTIVE_QUESTION_TYPES.has(String(q.type))) {
+      const fp = normalizeQuestionFingerprint(q.type, q.question, q.options);
+      const cachedEntry = await lookupQuizCache(fp);
+      const cachedAns = resolveCachedAnswerForQuestion(q, cachedEntry);
+      if (cachedAns && cachedAns.length) {
+        log(`[题库缓存] 命中本地答案: ${cachedAns.join(' / ')}（置信 ${Math.round((cachedAns.confidence || 0) * 100)}%）`, 'ok');
+        return cachedAns;
+      }
+    }
     if (CONFIG.aiEnabled && CONFIG.aiKey) {
       const r = await channelAI(q);
       const ans = filterAnswers(r.answer);
@@ -1005,6 +1555,7 @@
           for (let i = 0; i < q.options.length; i++) if (!idx.includes(i)) wrongIdx.push(i);
           if (wrongIdx.length) {
             idx = [wrongIdx[Math.floor(Math.random() * wrongIdx.length)]];
+            if (writeCtx) writeCtx.deliberateError = true;
             log('🎭 拟人模式:本题故意答错(配置概率)', 'info');
           }
         }
@@ -1050,6 +1601,7 @@
         if (wantTrue === null) return false;
         if (CONFIG.deliberateErrorRate > 0 && Math.random() < CONFIG.deliberateErrorRate) {
           wantTrue = !wantTrue;
+          if (writeCtx) writeCtx.deliberateError = true;
           log('🎭 拟人模式:本题故意答错(配置概率)', 'info');
         }
         if (writeCtx) writeCtx.expectedJudgeTrue = wantTrue;
@@ -1700,7 +2252,8 @@
       confidenceSum,
       hasUnresolvedEncryption,
       unknownTypeCount = 0,
-      unverifiedCount = 0
+      unverifiedCount = 0,
+      subjectiveCount = 0
     } = summary;
 
     if (typeof entryType !== 'string' || !ALLOWED_ENTRY_TYPES.has(entryType)) {
@@ -1729,6 +2282,9 @@
     }
     if (!isNonNegativeInt(unverifiedCount) || unverifiedCount > parsedCount) {
       return finish(rejectSubmit('invalid_input', '未验证题数非法或越界，禁止自动提交', 0));
+    }
+    if (!isNonNegativeInt(subjectiveCount) || subjectiveCount > parsedCount) {
+      return finish(rejectSubmit('invalid_input', '主观题计数非法或越界，禁止自动提交', 0));
     }
     if (typeof confidenceSum !== 'number' || !Number.isFinite(confidenceSum) || confidenceSum < 0) {
       return finish(rejectSubmit('invalid_input', '置信度总和非法（缺失/NaN/Infinity/负数），禁止自动提交', 0));
@@ -1759,6 +2315,10 @@
     // 未知题型检查
     if (unknownTypeCount > 0) {
       return finish(rejectSubmit('unknown_question_type', `存在 ${unknownTypeCount} 道未知或不支持的题型，禁止自动提交`, accuracy));
+    }
+    // 主观题永不自动提交（Decision 1A）
+    if (subjectiveCount > 0) {
+      return finish(rejectSubmit('contains_subjective', `包含 ${subjectiveCount} 道主观题，已填写参考答案但不自动提交，请人工核对`, accuracy));
     }
     // 题目解析完整性检查（例如 10 题只解析成功 1 题必须禁止自动提交）
     if (parsedCount < totalCount) {
@@ -1998,7 +2558,7 @@
         log('⛔ 拒绝执行提交：控制器已销毁（过期 Claim）', 'warn');
         return false;
       }
-      if (PAUSED || CONFIG.autoSubmit !== true || meta.configVersion !== configVersion) {
+      if (PAUSED || GUARD_PAUSED || CONFIG.autoSubmit !== true || meta.configVersion !== configVersion) {
         setOut({ attempted: false, confirmed: false, rejectedByGuard: true });
         log('⛔ 拒绝执行提交：配置已变更、已暂停或已关闭自动提交（过期 Claim）', 'warn');
         return false;
@@ -2267,6 +2827,7 @@
         // 拟人:按配置概率故意答错(真人不会全对)
         if (CONFIG.deliberateErrorRate > 0 && Math.random() < CONFIG.deliberateErrorRate) {
           wantTrue = !wantTrue;
+          if (writeCtx) writeCtx.deliberateError = true;
           log('🎭 拟人模式:本题故意答错(配置概率)', 'info');
         }
         if (writeCtx) writeCtx.expectedJudgeTrue = wantTrue;
@@ -2297,6 +2858,7 @@
           for (let i = 0; i < q.options.length; i++) if (!idx.includes(i)) wrongIdx.push(i);
           if (wrongIdx.length) {
             idx = [wrongIdx[Math.floor(Math.random() * wrongIdx.length)]];
+            if (writeCtx) writeCtx.deliberateError = true;
             log('🎭 拟人模式:本题故意答错(配置概率)', 'info');
           }
         }
@@ -2384,6 +2946,7 @@
           return true;
         }
         container.__cxHandledAt = Date.now();
+        notifyQuizActivity();
 
         // 若弹题内存在字体加密，先尝试解密；仍残留则禁止自动提交
         let hasUnresolvedEncryption = false;
@@ -2406,9 +2969,13 @@
         let answeredCount = 0;
         let unknownTypeCount = 0;
         let unverifiedCount = 0;
+        let subjectiveCount = 0;
         let confidenceSum = 0;
+        const problematicItems = [];
 
-        if (!hasUnresolvedEncryption) {
+        if (hasUnresolvedEncryption) {
+          problematicItems.push(buildReviewPayload(null, [], 0, 'unresolved_font_encryption', container));
+        } else {
           for (const itemEl of targets) {
             if (!isCtrlAlive() || (taskState && taskState.cancelled)) return false;
             let q = extractQuizQuestion(itemEl, win);
@@ -2417,14 +2984,19 @@
             if (!q || !q.question) {
               log('⚠ 发现疑似弹题但无法解析题目,已记录 DOM', 'warn');
               log('DOM: ' + String(itemEl.outerHTML).slice(0, 1500), 'info');
+              problematicItems.push(buildReviewPayload(null, [], 0, 'unparsed', itemEl));
               continue;
             }
             parsedCount++;
-            if (!SUPPORTED_QUESTION_TYPES.has(String(q.type))) {
+            const typeStr = String(q.type);
+            if (!SUPPORTED_QUESTION_TYPES.has(typeStr)) {
               unknownTypeCount++;
               log(`⚠ 弹题为未知题型(${q.type})，跳过自动作答并禁止提交`, 'warn');
+              problematicItems.push(buildReviewPayload(q, [], 0, 'unknown_question_type', itemEl));
               continue;
             }
+            const isSubj = SUBJECTIVE_QUESTION_TYPES.has(typeStr);
+            if (isSubj) subjectiveCount++;
             if (!itemEl.__cxDomLogged) {
               itemEl.__cxDomLogged = true;
               log('DOM侦察: ' + String(itemEl.outerHTML).slice(0, 1500), 'info');
@@ -2439,6 +3011,7 @@
               : 0;
             if (qConf < CONFIG.minAccuracy) {
               unverifiedCount++;
+              problematicItems.push(buildReviewPayload(q, answers, qConf, isSubj ? 'contains_subjective' : 'low_confidence', itemEl));
               log(`弹题置信 ${Math.round(qConf * 100)}% 低于门槛 ${Math.round(CONFIG.minAccuracy * 100)}%，不自动作答/提交`, 'warn');
               continue;
             }
@@ -2453,8 +3026,13 @@
             if (verify.verified) {
               answeredCount++;
               confidenceSum += qConf;
+              maybeCacheVerifiedObjectiveAnswer(q, answers, qConf, verify, hasUnresolvedEncryption, writeCtx);
+              if (isSubj) {
+                problematicItems.push(buildReviewPayload(q, answers, qConf, 'contains_subjective', itemEl));
+              }
             } else {
               unverifiedCount++;
+              problematicItems.push(buildReviewPayload(q, answers, qConf, isSubj ? 'contains_subjective' : 'unverified', itemEl));
               log(`弹题作答验证未通过(${verify.reason})，禁止自动提交`, 'warn');
             }
           }
@@ -2471,10 +3049,12 @@
           confidenceSum,
           hasUnresolvedEncryption,
           unknownTypeCount,
-          unverifiedCount
+          unverifiedCount,
+          subjectiveCount
         }, CONFIG, { win, root: container, ctrl: activeCtrl, fingerprint: fp });
 
         if (!decision.allowSubmit) {
+          reportReviewItems(problematicItems);
           log(`弹题未自动提交：${decision.message}`, 'warn');
           return true;
         }
@@ -2502,12 +3082,12 @@
               clickCloseButton(win, container, { scopeOnly: true });
             }
           }
-          try { if (player) player.play(); } catch (e) { /* ignore */ }
-        } else if (!submitStatus.rejectedByGuard && isCtrlAlive() && !PAUSED && CONFIG.autoSubmit === true) {
+          try { if (player && !GUARD_PAUSED) player.play(); } catch (e) { /* ignore */ }
+        } else if (!submitStatus.rejectedByGuard && isCtrlAlive() && !PAUSED && !GUARD_PAUSED && CONFIG.autoSubmit === true) {
           // 某些弹题提交按钮本身文案为“继续学习”时，仅在未因守卫拒绝且上下文仍有效时允许点击继续
           if (clickContinueButton(win, container, { scopeOnly: true })) {
             markRootSubmitted(win, container, fp);
-            try { if (player) player.play(); } catch (e) { /* ignore */ }
+            try { if (player && !GUARD_PAUSED) player.play(); } catch (e) { /* ignore */ }
           } else {
             log('弹题未找到提交入口，请手动处理', 'warn');
           }
@@ -2559,7 +3139,12 @@
     if (!player) { log('无法获取播放器对象,跳过', 'err'); return; }
     try { player.muted(true); } catch (e) { /* ignore */ }
     try { player.playbackRate(CONFIG.speed); } catch (e) { /* ignore */ }
-    try { player.play(); } catch (e) { /* ignore */ }
+    activeVideoPlayer = player;
+    if (GUARD_PAUSED) {
+      try { if (typeof player.pause === 'function') player.pause(); } catch (e) { /* ignore */ }
+    } else {
+      try { player.play(); } catch (e) { /* ignore */ }
+    }
     log(`▶ 开始播放视频(静音, ${CONFIG.speed}x 原速)`, 'ok');
     const ctrl = activeCtrl;
     await new Promise((resolve) => {
@@ -2578,6 +3163,7 @@
         if (finished) return;
         finished = true;
         taskState.cancelled = true;
+        if (activeVideoPlayer === player) activeVideoPlayer = null;
         if (timer !== null) { try { clearInterval(timer); } catch (e) {} timer = null; }
         if (progressTimer !== null) { try { clearInterval(progressTimer); } catch (e) {} progressTimer = null; }
         try { if (typeof player.off === 'function') player.off('ended', onEnded); } catch (e) {}
@@ -2593,6 +3179,19 @@
           finish();
           return;
         }
+        if (detectCaptchaOnPage([window, outerWin, win])) {
+          try { if (typeof player.pause === 'function') player.pause(); } catch (e) { /* ignore */ }
+          return;
+        }
+        if (GUARD_PAUSED) {
+          try {
+            if (typeof player.paused === 'function' && !player.paused() && typeof player.pause === 'function') {
+              player.pause();
+            }
+          } catch (e) { /* ignore */ }
+          consecutiveErrors = 0;
+          return;
+        }
         if (quizBusy) return;
         quizBusy = true;
         try {
@@ -2606,7 +3205,7 @@
             finish();
             return;
           }
-          if (player.paused()) {
+          if (!GUARD_PAUSED && player.paused()) {
             try { player.play(); } catch (e) { /* ignore */ }
           }
           consecutiveErrors = 0;
@@ -2625,8 +3224,13 @@
       const reportProgress = () => {
         if (finished || !isCtrlAlive(ctrl)) { finish(); return; }
         try {
-          if (typeof AndroidBridge !== 'undefined' && AndroidBridge.studyProgress) {
-            AndroidBridge.studyProgress(Math.round(player.currentTime() || 0), Math.round(player.duration() || 0), !!player.paused());
+          const curSec = Math.round(player.currentTime() || 0);
+          const durSec = Math.round(player.duration() || 0);
+          const isPaused = !!player.paused();
+          if (typeof window !== 'undefined' && window.__cxBridge && typeof window.__cxBridge.progress === 'function') {
+            window.__cxBridge.progress(curSec, durSec, isPaused);
+          } else if (typeof AndroidBridge !== 'undefined' && AndroidBridge.studyProgress) {
+            AndroidBridge.studyProgress(curSec, durSec, isPaused);
           }
         } catch (e) {}
       };
@@ -2654,7 +3258,12 @@
     const audio = win.document.getElementById(ruleStr('audioPlayerId', 'audio_html5_api'));
     audio.muted = true;
     audio.volume = 0;
-    try { audio.play().catch(() => { /* 首次可能需要用户点击页面 */ }); } catch (e) { /* ignore */ }
+    activeAudioEl = audio;
+    if (GUARD_PAUSED) {
+      try { if (typeof audio.pause === 'function') audio.pause(); } catch (e) { /* ignore */ }
+    } else {
+      try { audio.play().catch(() => { /* 首次可能需要用户点击页面 */ }); } catch (e) { /* ignore */ }
+    }
     log('♪ 开始播放音频(静音)', 'ok');
     const ctrl = activeCtrl;
     await new Promise((resolve) => {
@@ -2665,6 +3274,7 @@
       const finish = () => {
         if (finished) return;
         finished = true;
+        if (activeAudioEl === audio) activeAudioEl = null;
         if (timer !== null) { try { clearInterval(timer); } catch (e) {} timer = null; }
         try { if (typeof audio.removeEventListener === 'function') audio.removeEventListener('ended', onEnded); } catch (e) {}
         resolve();
@@ -2677,6 +3287,13 @@
         if (!isNodeConnected(iframe)) { finish(); return; }
         try {
           if (audio.ended) { finish(); return; }
+          if (GUARD_PAUSED) {
+            if (!audio.paused && typeof audio.pause === 'function') {
+              try { audio.pause(); } catch (e) { /* ignore */ }
+            }
+            consecutiveErrors = 0;
+            return;
+          }
           if (audio.paused) { try { audio.play().catch(() => { /* ignore */ }); } catch (e) { /* ignore */ } }
           consecutiveErrors = 0;
         } catch (e) {
@@ -2747,6 +3364,7 @@
         workStyle = true;
       }
       if (!els.length) { log('未找到题目', 'warn'); return; }
+      notifyQuizActivity();
 
       let hasUnresolvedEncryption = false;
       if (win.document.querySelector('.font-cxsecret')) {
@@ -2762,23 +3380,32 @@
       let answeredCount = 0;
       let unknownTypeCount = 0;
       let unverifiedCount = 0;
+      let subjectiveCount = 0;
       let confidenceSum = 0;
+      const problematicItems = [];
 
-      if (!hasUnresolvedEncryption) {
+      if (hasUnresolvedEncryption) {
+        problematicItems.push(buildReviewPayload(null, [], 0, 'unresolved_font_encryption', win.document.body));
+      } else {
         log(`📝 章节测验${workStyle ? '(作业结构)' : ''},共 ${totalCount} 题`, 'ok');
         for (let i = 0; i < els.length; i++) {
           const el = els[i];
           const q = workStyle ? extractWorkQuestion(el, win) : extractQuizQuestion(el, win);
           if (!q) {
             log(`第 ${i + 1}/${totalCount} 题 ✗ 解析失败`, 'warn');
+            problematicItems.push(buildReviewPayload(null, [], 0, 'unparsed', el));
             continue;
           }
           parsedCount++;
-          if (!SUPPORTED_QUESTION_TYPES.has(String(q.type))) {
+          const typeStr = String(q.type);
+          if (!SUPPORTED_QUESTION_TYPES.has(typeStr)) {
             unknownTypeCount++;
             log(`第 ${i + 1}/${totalCount} 题 ✗ 未知题型(${q.type})，跳过作答`, 'warn');
+            problematicItems.push(buildReviewPayload(q, [], 0, 'unknown_question_type', el));
             continue;
           }
+          const isSubj = SUBJECTIVE_QUESTION_TYPES.has(typeStr);
+          if (isSubj) subjectiveCount++;
           await randomSleep(CONFIG.answerIntervalMin, CONFIG.answerIntervalMax);
           const answers = await getAnswers(q);
           const qConf = (answers && typeof answers.confidence === 'number' && Number.isFinite(answers.confidence))
@@ -2793,8 +3420,16 @@
           if (verify.verified) {
             answeredCount++;
             confidenceSum += qConf;
+            maybeCacheVerifiedObjectiveAnswer(q, answers, qConf, verify, hasUnresolvedEncryption, writeCtx);
           } else {
             unverifiedCount++;
+          }
+          if (isSubj) {
+            problematicItems.push(buildReviewPayload(q, answers, qConf, 'contains_subjective', el));
+          } else if (!verify.verified) {
+            problematicItems.push(buildReviewPayload(q, answers, qConf, 'unverified', el));
+          } else if (qConf + 1e-9 < CONFIG.minAccuracy) {
+            problematicItems.push(buildReviewPayload(q, answers, qConf, 'low_confidence', el));
           }
           log(
             `第 ${i + 1}/${totalCount} 题(类型 ${q.type}) ${verify.verified ? '✓ 已作答并验证' : `✗ 未通过验证(${verify.reason})`} · 置信 ${Math.round(qConf * 100)}%`,
@@ -2813,7 +3448,8 @@
         confidenceSum,
         hasUnresolvedEncryption,
         unknownTypeCount,
-        unverifiedCount
+        unverifiedCount,
+        subjectiveCount
       }, CONFIG, { win, root: workRoot, ctrl: activeCtrl, fingerprint: workFp });
 
       if (decision.allowSubmit) {
@@ -2833,6 +3469,7 @@
           log('未找到提交入口,请手动提交', 'warn');
         }
       } else {
+        reportReviewItems(problematicItems);
         log(decision.message, 'warn');
         try { win.alert = () => {}; if (typeof win.noSubmit === 'function') win.noSubmit(); } catch (e) { /* ignore */ }
       }
@@ -2856,6 +3493,7 @@
       await waitElementLoaded(window, '.questionLi', 30000);
       const els = Array.from(document.querySelectorAll('.questionLi'));
       if (!els.length) { log('未找到作业题目', 'warn'); return; }
+      notifyQuizActivity();
 
       let hasUnresolvedEncryption = false;
       if (window.document.querySelector('.font-cxsecret')) {
@@ -2871,7 +3509,9 @@
       let answeredCount = 0;
       let unknownTypeCount = 0;
       let unverifiedCount = 0;
+      let subjectiveCount = 0;
       let confidenceSum = 0;
+      const homeworkReviewItems = [];
 
       if (hasUnresolvedEncryption) {
         log('⚠ 作业字体解密未成功，中止自动填写（避免写入乱码答案）', 'warn');
@@ -2885,11 +3525,14 @@
             continue;
           }
           parsedCount++;
-          if (!SUPPORTED_QUESTION_TYPES.has(String(q.type))) {
+          const typeStr = String(q.type);
+          if (!SUPPORTED_QUESTION_TYPES.has(typeStr)) {
             unknownTypeCount++;
             log(`第 ${i + 1}/${totalCount} 题 ✗ 未知题型(${q.type})，跳过填写`, 'warn');
+            homeworkReviewItems.push(buildReviewPayload(q, [], 0, 'unknown_question_type', els[i]));
             continue;
           }
+          if (SUBJECTIVE_QUESTION_TYPES.has(typeStr)) subjectiveCount++;
           const answers = await getAnswers(q);
           const qConf = (answers && typeof answers.confidence === 'number' && Number.isFinite(answers.confidence))
             ? Math.max(0, Math.min(1, answers.confidence))
@@ -2902,9 +3545,12 @@
           if (verify.verified) {
             answeredCount++;
             confidenceSum += qConf;
+            maybeCacheVerifiedObjectiveAnswer(q, answers, qConf, verify, hasUnresolvedEncryption, writeCtx);
           } else {
             unverifiedCount++;
           }
+          // 作业页永不自动交卷：所有已解析题目连同 AI 参考答案全部上报复核队列
+          homeworkReviewItems.push(buildReviewPayload(q, answers, qConf, 'homework_manual_only', els[i]));
           const size = (answers || []).join('').length;
           log(
             `第 ${i + 1}/${totalCount} 题 ${verify.verified ? `✓ 已作答(回读校验通过, ${size} 字)` : `✗ 写入或回读验证失败(${verify.reason}, 收到 ${size} 字)`}`,
@@ -2921,8 +3567,10 @@
         confidenceSum,
         hasUnresolvedEncryption,
         unknownTypeCount,
-        unverifiedCount
+        unverifiedCount,
+        subjectiveCount
       }, CONFIG);
+      reportReviewItems(homeworkReviewItems);
       // 仅在解密未阻断且至少成功写入并验证 1 题时标记完成；全失败/未解密时恢复 idle 允许重试
       if (!hasUnresolvedEncryption && answeredCount > 0) {
         window.__cxHomeworkState = 'done';
@@ -2983,6 +3631,7 @@
           return;
         }
         pendingEls.forEach((el) => { el.__cxHandledAt = Date.now(); });
+        notifyQuizActivity();
 
         let hasUnresolvedEncryption = false;
         if (document.querySelector('.font-cxsecret')) {
@@ -2997,9 +3646,13 @@
         let answeredCount = 0;
         let unknownTypeCount = 0;
         let unverifiedCount = 0;
+        let subjectiveCount = 0;
         let confidenceSum = 0;
+        const problematicItems = [];
 
-        if (!hasUnresolvedEncryption) {
+        if (hasUnresolvedEncryption) {
+          problematicItems.push(buildReviewPayload(null, [], 0, 'unresolved_font_encryption', document.body));
+        } else {
           log(`📝 检测到顶层测验(共 ${totalCount} 题)`, 'ok');
           for (let i = 0; i < pendingEls.length; i++) {
             if (!isCtrlAlive() || PAUSED) return;
@@ -3007,14 +3660,19 @@
             const q = extractQuizQuestion(pendingEls[i], window);
             if (!q) {
               log(`第 ${i + 1}/${totalCount} 题 ✗ 解析失败`, 'warn');
+              problematicItems.push(buildReviewPayload(null, [], 0, 'unparsed', pendingEls[i]));
               continue;
             }
             parsedCount++;
-            if (!SUPPORTED_QUESTION_TYPES.has(String(q.type))) {
+            const typeStr = String(q.type);
+            if (!SUPPORTED_QUESTION_TYPES.has(typeStr)) {
               unknownTypeCount++;
               log(`第 ${i + 1}/${totalCount} 题 ✗ 未知题型(${q.type})，跳过作答`, 'warn');
+              problematicItems.push(buildReviewPayload(q, [], 0, 'unknown_question_type', pendingEls[i]));
               continue;
             }
+            const isSubj = SUBJECTIVE_QUESTION_TYPES.has(typeStr);
+            if (isSubj) subjectiveCount++;
             const answers = await getAnswers(q);
             if (!isCtrlAlive() || PAUSED) return;
             const topConf = (answers && typeof answers.confidence === 'number' && Number.isFinite(answers.confidence))
@@ -3022,6 +3680,7 @@
               : 0;
             if (topConf < CONFIG.minAccuracy) {
               unverifiedCount++;
+              problematicItems.push(buildReviewPayload(q, answers, topConf, isSubj ? 'contains_subjective' : 'low_confidence', pendingEls[i]));
               log(`顶层测验第 ${i + 1} 题置信 ${Math.round(topConf * 100)}% 低于门槛 ${Math.round(CONFIG.minAccuracy * 100)}%，不自动作答`, 'warn');
               continue;
             }
@@ -3033,8 +3692,13 @@
             if (verify.verified) {
               answeredCount++;
               confidenceSum += topConf;
+              maybeCacheVerifiedObjectiveAnswer(q, answers, topConf, verify, hasUnresolvedEncryption, writeCtx);
+              if (isSubj) {
+                problematicItems.push(buildReviewPayload(q, answers, topConf, 'contains_subjective', pendingEls[i]));
+              }
             } else {
               unverifiedCount++;
+              problematicItems.push(buildReviewPayload(q, answers, topConf, isSubj ? 'contains_subjective' : 'unverified', pendingEls[i]));
             }
             log(`第 ${i + 1}/${totalCount} 题 ${verify.verified ? '✓ 已作答并验证' : `✗ 未通过验证(${verify.reason})`}`, verify.verified ? 'ok' : 'warn');
           }
@@ -3050,7 +3714,8 @@
           confidenceSum,
           hasUnresolvedEncryption,
           unknownTypeCount,
-          unverifiedCount
+          unverifiedCount,
+          subjectiveCount
         }, CONFIG, { win: window, root: topRoot, ctrl: activeCtrl, fingerprint: topFp });
 
         if (decision.allowSubmit) {
@@ -3064,6 +3729,7 @@
           }
           log(submitted ? `顶层测验已自动提交(${answeredCount}/${totalCount})` : `顶层测验作答完成(${answeredCount}/${totalCount}),未找到提交按钮请留意`, 'ok');
         } else {
+          reportReviewItems(problematicItems);
           log(`顶层测验未自动提交(${answeredCount}/${totalCount})：${decision.message}`, 'warn');
         }
         return;
@@ -3072,6 +3738,7 @@
       const container = heuristicFindQuiz(window);
       if (container && !isRootBlockedByHistory(window, container)) {
         container.__cxHandledAt = Date.now();
+        notifyQuizActivity();
         let hasUnresolvedEncryption = false;
         if (container.querySelector && container.querySelector('.font-cxsecret')) {
           log('🔐 顶层弹题检测到字体加密，正在尝试解密...', 'warn');
@@ -3083,15 +3750,23 @@
         let answeredCount = 0;
         let unknownTypeCount = 0;
         let unverifiedCount = 0;
+        let subjectiveCount = 0;
         let confidenceSum = 0;
+        const problematicItems = [];
 
-        if (!hasUnresolvedEncryption) {
+        if (hasUnresolvedEncryption) {
+          problematicItems.push(buildReviewPayload(null, [], 0, 'unresolved_font_encryption', container));
+        } else {
           const q = extractHeuristicQuestion(container);
           if (q && q.question) {
             parsedCount = 1;
-            if (!SUPPORTED_QUESTION_TYPES.has(String(q.type))) {
+            const typeStr = String(q.type);
+            if (!SUPPORTED_QUESTION_TYPES.has(typeStr)) {
               unknownTypeCount = 1;
+              problematicItems.push(buildReviewPayload(q, [], 0, 'unknown_question_type', container));
             } else {
+              const isSubj = SUBJECTIVE_QUESTION_TYPES.has(typeStr);
+              if (isSubj) subjectiveCount = 1;
               log(`❓ 检测到顶层弹题: ${q.question.slice(0, 40)}...`, 'warn');
               const answers = await getAnswers(q);
               if (!isCtrlAlive() || PAUSED) return;
@@ -3107,16 +3782,24 @@
                 if (verify.verified) {
                   answeredCount = 1;
                   confidenceSum = topConf;
+                  maybeCacheVerifiedObjectiveAnswer(q, answers, topConf, verify, hasUnresolvedEncryption, writeCtx);
+                  if (isSubj) {
+                    problematicItems.push(buildReviewPayload(q, answers, topConf, 'contains_subjective', container));
+                  }
                   log('顶层弹题已作答并验证', 'ok');
                 } else {
                   unverifiedCount = 1;
+                  problematicItems.push(buildReviewPayload(q, answers, topConf, isSubj ? 'contains_subjective' : 'unverified', container));
                   log(`顶层弹题作答验证未通过(${verify.reason})`, 'warn');
                 }
               } else {
                 unverifiedCount = 1;
+                problematicItems.push(buildReviewPayload(q, answers, topConf, isSubj ? 'contains_subjective' : 'low_confidence', container));
                 log(`顶层弹题置信 ${Math.round(topConf * 100)}% 低于门槛 ${Math.round(CONFIG.minAccuracy * 100)}%，不自动作答/提交`, 'warn');
               }
             }
+          } else {
+            problematicItems.push(buildReviewPayload(null, [], 0, 'unparsed', container));
           }
         }
 
@@ -3129,7 +3812,8 @@
           confidenceSum,
           hasUnresolvedEncryption,
           unknownTypeCount,
-          unverifiedCount
+          unverifiedCount,
+          subjectiveCount
         }, CONFIG, { win: window, root: container, ctrl: activeCtrl, fingerprint: fp });
 
         if (decision.allowSubmit) {
@@ -3152,12 +3836,13 @@
                 clickCloseButton(window, container, { scopeOnly: true });
               }
             }
-          } else if (!submitStatus.rejectedByGuard && isCtrlAlive() && !PAUSED && CONFIG.autoSubmit === true) {
+          } else if (!submitStatus.rejectedByGuard && isCtrlAlive() && !PAUSED && !GUARD_PAUSED && CONFIG.autoSubmit === true) {
             if (clickContinueButton(window, container, { scopeOnly: true })) {
               markRootSubmitted(window, container, fp);
             }
           }
         } else {
+          reportReviewItems(problematicItems);
           log(`顶层弹题未自动提交：${decision.message}`, 'warn');
         }
       }
@@ -3168,7 +3853,11 @@
 
   // 新版知识卡片循环(2025-2026 knowledge/cards 结构:卡片内嵌视频/图片/检测模块,顶层切节)
   async function newChapterLoop(cardsWin) {
-    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
+    const shouldStop = () => {
+      if (PAUSED || GUARD_PAUSED) { lastIframeUrl = ''; return true; }
+      return dailyLimitReached || !isCtrlAlive();
+    };
+    if (shouldStop()) return;
     log('🧭 检测到新版知识卡片结构,启用新适配', 'ok');
     const limitHit = () => {
       try {
@@ -3181,20 +3870,21 @@
     }
     // 0) 顶层题目(新版弹题/判断题直接渲染在顶层 document)
     await topLevelQuiz();
-    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
+    if (shouldStop()) return;
     // 1) 学习检测:点击 tab → 等 work iframe → 做题;若无 work iframe 则尝试顶层题目
     if (CONFIG.autoWork) {
       const tabClicked = clickByText(cardsWin, ['学习检测', '学习测验']);
       if (tabClicked) {
         await sleepCancelable(2, activeCtrl);
-        if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
+        if (shouldStop()) return;
         let workFrame = null;
         for (let i = 0; i < 20 && !workFrame; i++) {
-          if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
+          if (shouldStop()) return;
           const fs = Array.from(cardsWin.document.querySelectorAll('iframe'));
           workFrame = fs.find((f) => /\/ananas\/modules\/work\//.test(String(f.src || ''))) || null;
           if (!workFrame) await sleepCancelable(1, activeCtrl);
         }
+        if (shouldStop()) return;
         if (workFrame) {
           await workTask(workFrame);
           log('✓ 学习检测完成', 'ok');
@@ -3204,43 +3894,40 @@
         }
       }
     }
-    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
+    if (shouldStop()) return;
     // 2) 视频任务(平台未限流时)
     if (!limitHit()) {
       let videoFrame = null;
       for (let i = 0; i < 20 && !videoFrame; i++) {
-        if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
+        if (shouldStop()) return;
         const fs = Array.from(cardsWin.document.querySelectorAll('iframe'));
         videoFrame = fs.find((f) => /\/ananas\/modules\/video\//.test(String(f.src || ''))) || null;
         if (!videoFrame) await sleepCancelable(1, activeCtrl);
       }
+      if (shouldStop()) return;
       if (videoFrame && CONFIG.autoVideo) {
         await videoTask(videoFrame, cardsWin);
       }
     }
-    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
+    if (shouldStop()) return;
     // 3) 图片任务
     {
       const fs = Array.from(cardsWin.document.querySelectorAll('iframe'));
       const imgFrame = fs.find((f) => /\/ananas\/modules\/(img|image|picture)\//.test(String(f.src || '')));
-      if (imgFrame) await imageTask(imgFrame);
+      if (imgFrame && !shouldStop()) await imageTask(imgFrame);
     }
-    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
+    if (shouldStop()) return;
     // 3.5) PDF/文档任务(纯 PDF 单模块卡片,如 3.8 节)
     {
       const fs = Array.from(cardsWin.document.querySelectorAll('iframe'));
       const pdfFrame = fs.find((f) => /\/ananas\/modules\/pdf\//.test(String(f.src || '')));
-      if (pdfFrame) await pdfTask(pdfFrame);
+      if (pdfFrame && !shouldStop()) await pdfTask(pdfFrame);
     }
-    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
+    if (shouldStop()) return;
     // 4) 切下一节
     await sleepCancelable(0.3, activeCtrl);
-    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
-    if (CONFIG.autoJump && clickNextSection()) {
-      log('→ 切换到下一节', 'ok');
-    } else {
-      log('未找到"下一节"按钮(可能已是最后一节)', 'warn');
-    }
+    if (shouldStop()) return;
+    finishChapterOrJumpNext('tasks_done');
   }
 
   // [StudyWhale] 尽量找到章节 iframe：常见 id、src 特征、最后退化为面积最大的 iframe
@@ -3329,9 +4016,9 @@
     let finishedCount = 0;
     for (const icon of Array.from(icons)) {
       if (!isCtrlAlive()) return;
-      if (PAUSED) {
+      if (PAUSED || GUARD_PAUSED) {
         lastIframeUrl = '';
-        log('⏸ 已暂停,本轮任务停止(点面板 ▶ 恢复)', 'warn');
+        log(GUARD_PAUSED ? '⏸ 护栏已暂停,本轮后续任务暂缓执行' : '⏸ 已暂停,本轮任务停止(点面板 ▶ 恢复)', 'warn');
         return;
       }
       if (dailyLimitReached) { log('⏹ 今日刷课已到上限,停止任务处理', 'warn'); return; }
@@ -3365,16 +4052,12 @@
       }
       await sleepCancelable(0.3, activeCtrl);
     }
-    if (!isCtrlAlive() || PAUSED || dailyLimitReached) {
-      if (PAUSED) lastIframeUrl = '';
+    if (!isCtrlAlive() || PAUSED || GUARD_PAUSED || dailyLimitReached) {
+      if (PAUSED || GUARD_PAUSED) lastIframeUrl = '';
       return;
     }
     log(`本章扫描结束(共 ${icons.length} 个任务点)`, 'ok');
-    if (CONFIG.autoJump) {
-      const next = document.querySelector('.nextChapter');
-      if (next) { log('→ 切换到下一章'); next.click(); }
-      else log('未找到下一章按钮(可能已是最后一章)', 'warn');
-    }
+    finishChapterOrJumpNext('tasks_done');
   }
 
   // 防止同一文档多次注入时产生多个并发轮询引擎（统一托管定时器与子任务清理器）
@@ -3452,8 +4135,13 @@
     let lastTopRunAt = 0;
     ctrl.addInterval(async () => {
       try {
-        if (ctrl.disposed || PAUSED || dailyLimitReached) return;
+        if (ctrl.disposed) return;
+        detectCaptchaOnPage([window]);
+        if (PAUSED || GUARD_PAUSED || dailyLimitReached) return;
         const f = findChapterFrame();
+        if (f) {
+          try { if (f.contentWindow) detectCaptchaOnPage([window, f.contentWindow]); } catch (e) { /* ignore */ }
+        }
         if (!f) {
           const now = Date.now();
           if (now - lastNoFrameDiag > 12000) {
@@ -3469,8 +4157,9 @@
               } catch (e) {
                 try { log('主循环异常: ' + e.message, 'err'); } catch (_) {}
               } finally {
+                if (PAUSED || GUARD_PAUSED) lastTopRunAt = 0;
                 running = false;
-                if (!ctrl.disposed) setStatus(PAUSED ? '已暂停' : '待机');
+                if (!ctrl.disposed) setStatus((PAUSED || GUARD_PAUSED) ? '已暂停' : '待机');
               }
             }
           }
@@ -3505,9 +4194,9 @@
             failed = true;
             try { log('主循环异常: ' + e.message, 'err'); } catch (_) {}
           } finally {
-            if (PAUSED || failed) lastIframeUrl = '';
+            if (PAUSED || GUARD_PAUSED || failed) lastIframeUrl = '';
             running = false;
-            if (!ctrl.disposed) setStatus(PAUSED ? '已暂停' : '待机');
+            if (!ctrl.disposed) setStatus((PAUSED || GUARD_PAUSED) ? '已暂停' : '待机');
           }
         }
       } catch (e) { /* ignore */ }

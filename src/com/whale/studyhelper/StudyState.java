@@ -24,6 +24,14 @@ public final class StudyState {
     public static volatile boolean videoPaused = true;
     public static volatile long lastLogAt = 0;
     public static volatile long scriptInjectedAt = 0;
+    public static volatile String queueProgress = "";
+    public static volatile String guardPauseReason = "";
+    public static volatile long timerRemainingSec = -1L;
+    public static volatile boolean captchaAlert = false;
+    public static volatile String captchaDetail = "";
+    public static volatile long lastQuizActivityAt = 0L;
+    public static volatile String currentCourseKey = "";
+    public static volatile String currentChapterId = "";
 
     private static final int MAX_LOGS = 80;
     private static final List<String> LOGS = Collections.synchronizedList(new ArrayList<String>());
@@ -76,7 +84,19 @@ public final class StudyState {
 
     public static String notificationText() {
         if (needLogin) return "学习通登录已失效，请回 App 重新扫码";
+        String qp = queueProgress == null ? "" : queueProgress;
+        if (captchaAlert) {
+            String det = captchaDetail == null ? "" : captchaDetail.trim();
+            if (det.length() > 28) det = det.substring(0, 28) + "…";
+            String base = det.isEmpty() ? "检测到安全验证/滑块，已暂停播放" : "检测到安全验证：" + det;
+            return qp.isEmpty() ? base : qp + " · " + base;
+        }
+        String pause = guardPauseReason == null ? "" : guardPauseReason;
+        if (!pause.isEmpty()) {
+            return qp.isEmpty() ? pause : qp + " · " + pause;
+        }
         String p = progressShort();
+        if (!qp.isEmpty()) p = qp + " · " + p;
         String log = lastLog == null ? "" : lastLog;
         if (log.length() > 34) log = log.substring(0, 34) + "…";
         if (!log.isEmpty()) return p + " · " + log;
@@ -88,8 +108,22 @@ public final class StudyState {
         sb.append("后台刷课服务：").append(serviceRunning ? "运行中" : "已停止").append('\n');
         sb.append("登录状态：").append(needLogin ? "登录已失效，请重新扫码" : "已登录（学习通会话保存在本机）").append('\n');
         if (!deviceLine.isEmpty()) sb.append("自适应规则：").append(deviceLine).append('\n');
+        String qp = queueProgress == null ? "" : queueProgress;
+        if (!qp.isEmpty()) sb.append("队列进度：").append(qp).append('\n');
         if (!courseTitle.isEmpty()) sb.append("课程：").append(courseTitle).append('\n');
         if (!chapterTitle.isEmpty()) sb.append("章节：").append(chapterTitle).append('\n');
+        if (captchaAlert) {
+            String det = captchaDetail == null ? "" : captchaDetail.trim();
+            sb.append("安全告警：检测到安全验证/滑块");
+            if (!det.isEmpty()) sb.append("（").append(det).append("）");
+            sb.append('\n');
+        }
+        String pause = guardPauseReason == null ? "" : guardPauseReason;
+        if (!pause.isEmpty()) sb.append("护栏暂停：").append(pause).append('\n');
+        long rem = timerRemainingSec;
+        if (rem >= 0L) {
+            sb.append("定时剩余：").append(fmtTime((int) Math.min(Integer.MAX_VALUE, rem))).append('\n');
+        }
         if (serviceRunning) {
             sb.append("状态：").append(status).append('\n');
             if (videoDur > 0) sb.append("视频：").append(progressShort()).append('\n');

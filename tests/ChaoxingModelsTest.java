@@ -1,6 +1,19 @@
 package com.whale.studyhelper;
 
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.zip.GZIPOutputStream;
 
 /** ChaoxingModels 纯 JVM 单元测试（不依赖 Android 运行时 org.json 实现）。 */
 public class ChaoxingModelsTest {
@@ -15,7 +28,7 @@ public class ChaoxingModelsTest {
         }
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         ChaoxingModels.Course c = new ChaoxingModels.Course();
         c.title = "高等数学";
         c.courseId = "101";
@@ -60,6 +73,272 @@ public class ChaoxingModelsTest {
         check("isLoginUrl false on mooc1", !ChaoxingModels.isLoginUrl("https://mooc1.chaoxing.com/mycourse/studentstudy"));
         check("jsEscape quotes", "a\\'b".equals(ChaoxingModels.jsEscape("a'b")));
         check("jsEscape newline stripped", "ab".equals(ChaoxingModels.jsEscape("a\nb\r")));
+
+        // ---- parseChaptersFromHtml ----
+        String sampleHtml =
+                "<html><body>" +
+                "<div class=\"top\"><a href=\"/mooc2-ans/mycourse/studentstudy?chapterId=100&amp;courseId=101\">入口无enc</a></div>" +
+                "<div class=\"chapter_unit\"><ul>" +
+                "  <li>" +
+                "    <div class=\"catalog_name\" id=\"cur1001\">" +
+                "      <div class=\"nested\"><span>1.1</span></div>" +
+                "      <a class=\"posCatalog_name clicktitle\" href=\"/mycourse/studentstudy?chapterId=1001&amp;courseId=101&amp;clazzid=202\">" +
+                "        <span class=\"num\">1.1</span>\n  课程导学  " +
+                "      </a>" +
+                "      <input type=\"hidden\" class=\"knowledgeJobCount\" value=\"1\" />" +
+                "      <span class=\"bntHoverTips\">已完成</span>" +
+                "    </div>" +
+                "  </li>" +
+                "  <li>" +
+                "    <div id='cur1002' class='catalog_name'>" +
+                "      <a title='1.2 微积分基础' href='https://mooc1.chaoxing.com/mycourse/studentstudy?chapterId=1002&amp;courseId=101&amp;enc=abc%2F123' class='clicktitle'><span></span></a>" +
+                "      <input type='hidden' class='knowledgeJobCount' value='2' />" +
+                "      <span class='bntHoverTips'>2个任务点</span>" +
+                "    </div>" +
+                "  </li>" +
+                "  <li>" +
+                "    <div id=\"cur1003\">" +
+                "      <a class=\"clicktitle\" href=\"javascript:void(0);\">1.3 尚未解锁章节</a>" +
+                "      <span class=\"bntHoverTips\">待解锁</span>" +
+                "    </div>" +
+                "  </li>" +
+                "  <li>" +
+                "    <div id=\"cur1004\">" +
+                "      <a class=\"clicktitle\" href=\"/mycourse/studentstudy?chapterId=1004&amp;courseId=101\">1.4 有任务点但文案含解锁</a>" +
+                "      <input type=\"hidden\" class=\"knowledgeJobCount\" value=\"1\" />" +
+                "      <span class=\"bntHoverTips\">可解锁测验</span>" +
+                "    </div>" +
+                "  </li>" +
+                "</ul></div>" +
+                "</body></html>";
+
+        ChaoxingModels.ChapterParseResult parsed = ChaoxingModels.parseChaptersFromHtml(sampleHtml);
+        check("parseHtml no error", parsed.error.isEmpty());
+        check("parseHtml count == 4", parsed.chapters.size() == 4);
+        check("parseHtml finishedCount == 1", parsed.finishedCount == 1);
+        check("parseHtml startChapter is 1002", parsed.startChapter != null && "1002".equals(parsed.startChapter.id));
+
+        ChaoxingModels.Chapter p0 = parsed.chapters.get(0);
+        check("parseHtml ch0 id", "1001".equals(p0.id));
+        check("parseHtml ch0 title collapsed", "1.1 课程导学".equals(p0.title));
+        check("parseHtml ch0 finished", p0.finished && !p0.unlock);
+        check("parseHtml ch0 href resolved & unescaped",
+                "https://mooc2-ans.chaoxing.com/mycourse/studentstudy?chapterId=1001&courseId=101&clazzid=202".equals(p0.href));
+
+        ChaoxingModels.Chapter p1 = parsed.chapters.get(1);
+        check("parseHtml ch1 title attribute fallback", "1.2 微积分基础".equals(p1.title));
+        check("parseHtml ch1 pending", !p1.finished && !p1.unlock);
+        check("parseHtml ch1 href unescaped",
+                "https://mooc1.chaoxing.com/mycourse/studentstudy?chapterId=1002&courseId=101&enc=abc%2F123".equals(p1.href));
+
+        ChaoxingModels.Chapter p2 = parsed.chapters.get(2);
+        check("parseHtml ch2 locked", !p2.finished && p2.unlock);
+        check("parseHtml ch2 javascript href ignored", p2.href.isEmpty());
+
+        ChaoxingModels.Chapter p3 = parsed.chapters.get(3);
+        check("parseHtml ch3 jobEl prevents unlock", !p3.unlock);
+
+        check("parseHtml entryHref prefers enc",
+                "https://mooc1.chaoxing.com/mycourse/studentstudy?chapterId=1002&courseId=101&enc=abc%2F123".equals(parsed.entryHref));
+        check("parseHtml enc url-decoded", "abc/123".equals(parsed.enc));
+
+        // login page detection
+        ChaoxingModels.ChapterParseResult loginByHost = ChaoxingModels.parseChaptersFromHtml(
+                "<html><script>location='https://passport2.chaoxing.com/login?fid=0'</script></html>");
+        check("parseHtml login by passport2", "need_login".equals(loginByHost.error));
+
+        ChaoxingModels.ChapterParseResult loginByText = ChaoxingModels.parseChaptersFromHtml(
+                "<html><head><title>用户登录</title></head><body>请扫码</body></html>");
+        check("parseHtml login by text", "need_login".equals(loginByText.error));
+
+        ChaoxingModels.ChapterParseResult emptyRes = ChaoxingModels.parseChaptersFromHtml("");
+        check("parseHtml empty safe", emptyRes.chapters.isEmpty() && emptyRes.error.isEmpty() && emptyRes.startChapter == null);
+        ChaoxingModels.ChapterParseResult nullRes = ChaoxingModels.parseChaptersFromHtml(null);
+        check("parseHtml null safe", nullRes.chapters.isEmpty() && nullRes.error.isEmpty());
+
+        // unquoted self-closing attribute: <input class=knowledgeJobCount/>
+        ChaoxingModels.ChapterParseResult unquotedRes = ChaoxingModels.parseChaptersFromHtml(
+                "<div class=\"chapter_unit\"><ul><li><div id=\"cur2001\">" +
+                "<a class=\"clicktitle\" href=\"/mycourse/studentstudy?chapterId=2001\">2.1 自闭合属性</a>" +
+                "<input class=knowledgeJobCount/>" +
+                "<span class=bntHoverTips>待解锁测验</span>" +
+                "</div></li></ul></div>");
+        check("parseHtml unquoted self-closing knowledgeJobCount parsed",
+                unquotedRes.chapters.size() == 1 && !unquotedRes.chapters.get(0).unlock);
+
+        // ---- resolveTargetChapters ----
+        List<ChaoxingModels.Chapter> catalog = parsed.chapters; // 1001(done), 1002(pending), 1003(locked), 1004(pending)
+        List<ChaoxingModels.Chapter> allPending = ChaoxingModels.resolveTargetChapters(catalog, "ALL_PENDING", null);
+        check("resolve ALL_PENDING size == 2", allPending.size() == 2);
+        check("resolve ALL_PENDING order", "1002".equals(allPending.get(0).id) && "1004".equals(allPending.get(1).id));
+
+        List<ChaoxingModels.Chapter> defaultPending = ChaoxingModels.resolveTargetChapters(catalog, null, null);
+        check("resolve null mode defaults to ALL_PENDING", defaultPending.size() == 2);
+
+        Set<String> customIds = new HashSet<String>(Arrays.asList("1001", "1003", "1004"));
+        List<ChaoxingModels.Chapter> custom = ChaoxingModels.resolveTargetChapters(catalog, "CUSTOM", customIds);
+        check("resolve CUSTOM size == 2 (rewatch 1001, skip locked 1003, include 1004)", custom.size() == 2);
+        check("resolve CUSTOM catalog order & allows finished", "1001".equals(custom.get(0).id) && "1004".equals(custom.get(1).id));
+
+        check("resolve null chapters -> empty", ChaoxingModels.resolveTargetChapters(null, "ALL_PENDING", null).isEmpty());
+        check("resolve CUSTOM null ids -> empty", ChaoxingModels.resolveTargetChapters(catalog, "CUSTOM", null).isEmpty());
+        check("resolve CUSTOM empty ids -> empty", ChaoxingModels.resolveTargetChapters(catalog, "CUSTOM", Collections.<String>emptySet()).isEmpty());
+        check("resolve list with null element",
+                ChaoxingModels.resolveTargetChapters(Arrays.asList((ChaoxingModels.Chapter) null, ch3), "ALL_PENDING", null).size() == 1);
+
+        // fetchChaptersNative / fetchChaptersInternal / fetchChaptersWithCheck
+        ChaoxingModels.ChapterParseResult nullCourseRes = ChaoxingModels.fetchChaptersNative(null, "", "");
+        check("fetchChaptersNative null course sets error", !nullCourseRes.error.isEmpty());
+
+        ChaoxingModels.ChapterParseResult untrustedInit = ChaoxingModels.fetchChaptersInternal(
+                "http://evil.example.com/studentcourse", "", "UA", true);
+        check("fetchChaptersInternal rejects untrusted host", "不可信目标地址".equals(untrustedInit.error));
+
+        final String[] seenCookie = new String[1];
+        final String[] seenUa = new String[1];
+        final String[] seenAe = new String[1];
+        final byte[] htmlBytes = sampleHtml.getBytes(StandardCharsets.UTF_8);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/plain", new HttpHandler() {
+            public void handle(HttpExchange ex) {
+                seenCookie[0] = ex.getRequestHeaders().getFirst("Cookie");
+                seenUa[0] = ex.getRequestHeaders().getFirst("User-Agent");
+                seenAe[0] = ex.getRequestHeaders().getFirst("Accept-Encoding");
+                try {
+                    ex.sendResponseHeaders(200, htmlBytes.length);
+                    OutputStream os = ex.getResponseBody();
+                    os.write(htmlBytes);
+                    os.close();
+                } catch (Exception ignored) {}
+            }
+        });
+        server.createContext("/gzip", new HttpHandler() {
+            public void handle(HttpExchange ex) {
+                try {
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    GZIPOutputStream gz = new GZIPOutputStream(bos);
+                    gz.write(htmlBytes);
+                    gz.close();
+                    byte[] gzBytes = bos.toByteArray();
+                    ex.getResponseHeaders().add("Content-Encoding", "gzip");
+                    ex.sendResponseHeaders(200, gzBytes.length);
+                    OutputStream os = ex.getResponseBody();
+                    os.write(gzBytes);
+                    os.close();
+                } catch (Exception ignored) {}
+            }
+        });
+        server.createContext("/r0", new HttpHandler() {
+            public void handle(HttpExchange ex) {
+                try { ex.getResponseHeaders().add("Location", "/r1"); ex.sendResponseHeaders(302, -1); ex.close(); } catch (Exception ignored) {}
+            }
+        });
+        server.createContext("/r1", new HttpHandler() {
+            public void handle(HttpExchange ex) {
+                try { ex.getResponseHeaders().add("Location", "/r2"); ex.sendResponseHeaders(302, -1); ex.close(); } catch (Exception ignored) {}
+            }
+        });
+        server.createContext("/r2", new HttpHandler() {
+            public void handle(HttpExchange ex) {
+                try { ex.getResponseHeaders().add("Location", "/r3"); ex.sendResponseHeaders(302, -1); ex.close(); } catch (Exception ignored) {}
+            }
+        });
+        server.createContext("/r3", new HttpHandler() {
+            public void handle(HttpExchange ex) {
+                try { ex.getResponseHeaders().add("Location", "/plain"); ex.sendResponseHeaders(302, -1); ex.close(); } catch (Exception ignored) {}
+            }
+        });
+        server.createContext("/to-login", new HttpHandler() {
+            public void handle(HttpExchange ex) {
+                try {
+                    ex.getResponseHeaders().add("Location", "https://passport2.chaoxing.com/login?fid=0");
+                    ex.sendResponseHeaders(302, -1);
+                    ex.close();
+                } catch (Exception ignored) {}
+            }
+        });
+        server.createContext("/to-evil-login", new HttpHandler() {
+            public void handle(HttpExchange ex) {
+                try {
+                    ex.getResponseHeaders().add("Location", "http://evil.com/login?fid=1");
+                    ex.sendResponseHeaders(302, -1);
+                    ex.close();
+                } catch (Exception ignored) {}
+            }
+        });
+        server.createContext("/403", new HttpHandler() {
+            public void handle(HttpExchange ex) {
+                try {
+                    byte[] b = "forbidden".getBytes(StandardCharsets.UTF_8);
+                    ex.sendResponseHeaders(403, b.length);
+                    OutputStream os = ex.getResponseBody();
+                    os.write(b);
+                    os.close();
+                } catch (Exception ignored) {}
+            }
+        });
+        server.createContext("/500", new HttpHandler() {
+            public void handle(HttpExchange ex) {
+                try {
+                    byte[] b = "error".getBytes(StandardCharsets.UTF_8);
+                    ex.sendResponseHeaders(500, b.length);
+                    OutputStream os = ex.getResponseBody();
+                    os.write(b);
+                    os.close();
+                } catch (Exception ignored) {}
+            }
+        });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            final String base = "http://127.0.0.1:" + port;
+            ChaoxingModels.TrustUrlCheck localOrChaoxing = new ChaoxingModels.TrustUrlCheck() {
+                @Override
+                public boolean isTrusted(String u) {
+                    return (u != null && u.startsWith(base + "/")) || NetGuard.isTrustedWebUrl(u);
+                }
+            };
+
+            ChaoxingModels.ChapterParseResult httpPlain = ChaoxingModels.fetchChaptersInternal(
+                    base + "/plain", "UID=42; _d=abc", "StudyWhaleTest/3.0", false);
+            check("fetchChaptersInternal 200 plain ok", httpPlain.error.isEmpty() && httpPlain.chapters.size() == 4);
+            check("fetchChaptersInternal sends Cookie", "UID=42; _d=abc".equals(seenCookie[0]));
+            check("fetchChaptersInternal sends User-Agent", "StudyWhaleTest/3.0".equals(seenUa[0]));
+            check("fetchChaptersInternal sends Accept-Encoding gzip",
+                    seenAe[0] != null && seenAe[0].toLowerCase().contains("gzip"));
+
+            ChaoxingModels.ChapterParseResult httpGzip = ChaoxingModels.fetchChaptersInternal(
+                    base + "/gzip", "", "UA", false);
+            check("fetchChaptersInternal 200 gzip ok", httpGzip.error.isEmpty() && httpGzip.chapters.size() == 4 && "abc/123".equals(httpGzip.enc));
+
+            ChaoxingModels.ChapterParseResult redir3 = ChaoxingModels.fetchChaptersWithCheck(
+                    base + "/r1", "", "UA", localOrChaoxing);
+            check("fetchChaptersWithCheck 3 redirects allowed", redir3.error.isEmpty() && redir3.chapters.size() == 4);
+
+            ChaoxingModels.ChapterParseResult redir4 = ChaoxingModels.fetchChaptersWithCheck(
+                    base + "/r0", "", "UA", localOrChaoxing);
+            check("fetchChaptersWithCheck >3 redirects rejected", "重定向次数过多".equals(redir4.error));
+
+            ChaoxingModels.ChapterParseResult redirLogin = ChaoxingModels.fetchChaptersWithCheck(
+                    base + "/to-login", "", "UA", localOrChaoxing);
+            check("fetchChaptersWithCheck login redirect -> need_login", "need_login".equals(redirLogin.error));
+
+            ChaoxingModels.ChapterParseResult redirEvilLogin = ChaoxingModels.fetchChaptersWithCheck(
+                    base + "/to-evil-login", "", "UA", localOrChaoxing);
+            check("fetchChaptersWithCheck untrusted login redirect rejected as untrusted",
+                    "重定向地址不受信任".equals(redirEvilLogin.error));
+
+            ChaoxingModels.ChapterParseResult res403 = ChaoxingModels.fetchChaptersInternal(
+                    base + "/403", "", "UA", false);
+            check("fetchChaptersInternal 403 error", "HTTP 403".equals(res403.error));
+
+            ChaoxingModels.ChapterParseResult res500 = ChaoxingModels.fetchChaptersInternal(
+                    base + "/500", "", "UA", false);
+            check("fetchChaptersInternal 500 error", "HTTP 500".equals(res500.error));
+        } finally {
+            server.stop(0);
+        }
 
         System.out.println("RESULT passed=" + passed + " failed=" + failed);
         if (failed > 0) System.exit(1);

@@ -32,6 +32,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests\js\epoch_and_claim_regression.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests\js\v3_features_regression.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install Android SDK 34 build-tools & platform
         shell: pwsh
@@ -45,32 +47,70 @@ jobs:
           $plat = Join-Path $env:ANDROID_HOME "platforms\android-34\android.jar"
           New-Item -ItemType Directory -Force -Path build\test-classes | Out-Null
           $src = @(
+            "src\com\whale\studyhelper\AiProbe.java",
+            "src\com\whale\studyhelper\AiRouter.java",
             "src\com\whale\studyhelper\CardsEnc.java",
             "src\com\whale\studyhelper\ChaoxingModels.java",
             "src\com\whale\studyhelper\FishLog.java",
             "src\com\whale\studyhelper\GmXhrSession.java",
             "src\com\whale\studyhelper\Gradients.java",
+            "src\com\whale\studyhelper\GuardPolicy.java",
             "src\com\whale\studyhelper\Haptics.java",
+            "src\com\whale\studyhelper\MiniJson.java",
             "src\com\whale\studyhelper\NetGuard.java",
             "src\com\whale\studyhelper\Prefs.java",
+            "src\com\whale\studyhelper\QuizCacheStore.java",
+            "src\com\whale\studyhelper\ReviewQueueStore.java",
             "src\com\whale\studyhelper\SecretStore.java",
             "src\com\whale\studyhelper\SpringInterpolator.java",
+            "src\com\whale\studyhelper\StudyPlanManager.java",
             "src\com\whale\studyhelper\Themes.java",
-            "src\com\whale\studyhelper\UiMotion.java"
+            "src\com\whale\studyhelper\UiMotion.java",
+            "src\com\whale\studyhelper\UpdateChecker.java",
+            "src\com\whale\studyhelper\Watchdog.java"
           )
           $tests = @(
+            "tests\AiProbeTest.java",
+            "tests\AiRouterTest.java",
             "tests\CardsEncTest.java",
             "tests\ChaoxingModelsTest.java",
             "tests\FishLogTest.java",
             "tests\GmXhrSessionTest.java",
             "tests\GradientsTest.java",
+            "tests\GuardPolicyTest.java",
+            "tests\MiniJsonTest.java",
             "tests\NetGuardTest.java",
+            "tests\QuizCacheStoreTest.java",
+            "tests\ReviewQueueStoreTest.java",
             "tests\SpringInterpolatorTest.java",
+            "tests\StudyPlanManagerTest.java",
             "tests\ThemesTest.java",
-            "tests\UiMotionTest.java"
+            "tests\UiMotionTest.java",
+            "tests\UpdateCheckerTest.java",
+            "tests\WatchdogTest.java"
           )
           javac --release 8 -encoding UTF-8 -classpath $plat -d build\test-classes @src @tests
-          foreach ($cls in @("CardsEncTest","ChaoxingModelsTest","FishLogTest","GmXhrSessionTest","GradientsTest","NetGuardTest","SpringInterpolatorTest","ThemesTest","UiMotionTest")) {
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($cls in @(
+            "AiProbeTest",
+            "AiRouterTest",
+            "CardsEncTest",
+            "ChaoxingModelsTest",
+            "FishLogTest",
+            "GmXhrSessionTest",
+            "GradientsTest",
+            "GuardPolicyTest",
+            "MiniJsonTest",
+            "NetGuardTest",
+            "QuizCacheStoreTest",
+            "ReviewQueueStoreTest",
+            "SpringInterpolatorTest",
+            "StudyPlanManagerTest",
+            "ThemesTest",
+            "UiMotionTest",
+            "UpdateCheckerTest",
+            "WatchdogTest"
+          )) {
             Write-Host "Running $cls..."
             java -cp "build\test-classes;$plat" "com.whale.studyhelper.$cls"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

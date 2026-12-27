@@ -9,10 +9,15 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.wifi.WifiManager;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -21,7 +26,6 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.Gravity;
-import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
@@ -35,13 +39,22 @@ import android.webkit.WebViewClient;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -51,13 +64,28 @@ import java.util.concurrent.atomic.AtomicLong;
 public class StudyWebService extends Service {
     public static final String CHANNEL_ID = "study_web_guard";
     public static final int NOTIFICATION_ID = 20361;
+    public static final String ALERT_CHANNEL_ID = "study_web_alert";
+    public static final int ALERT_NOTIFICATION_ID = 20362;
+
     public static final String ACTION_START = "com.whale.studyhelper.action.START_STUDY";
     public static final String ACTION_STOP = "com.whale.studyhelper.action.STOP_STUDY";
+    public static final String ACTION_START_PLAN = "com.whale.studyhelper.action.START_PLAN";
+    public static final String ACTION_PLAN_UPDATED = "com.whale.studyhelper.action.PLAN_UPDATED";
+
     public static final String EXTRA_URL = "url";
     public static final String EXTRA_COURSE = "course";
     public static final String EXTRA_CHAPTER = "chapter";
+    public static final String EXTRA_OPEN_LOGIN = "open_login";
+    public static final String EXTRA_CAPTCHA_ALERT = "captcha_alert";
+
     public static final String DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+
+    private static final String STUDENTCOURSE_COOKIE_URL =
+            "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse";
+    private static final String K_STUDY_PLAN_MODE = "study_plan_mode";
+    private static final long ALERT_COOLDOWN_MS = 15_000L;
+    private static final long[] UNLOCK_BACKOFF_MS = new long[]{3000L, 6000L, 12000L};
 
     private static volatile StudyWebService INSTANCE;
 
@@ -72,11 +100,13 @@ public class StudyWebService extends Service {
     private long startedAt = 0;
     private boolean stoppedByUser = false;
     private boolean needLoginHandled = false;
+    private volatile boolean destroyed = false;
     private Runnable ticker;
     private DeviceProfile deviceProfile;
     private String lastDiagUrl = "";
     private long fishSecAccum = 0;      // 本次会话未落盘的看课秒数
     private long lastFishSaveMs = 0;    // 上次落盘时间（wall clock）
+
     /** 每次注入脚本随机生成的桥令牌；页面脚本拿不到，旧令牌立即失效。 */
     private volatile String bridgeToken = "";
     private volatile long activeEpoch = 0L;
@@ -84,12 +114,65 @@ public class StudyWebService extends Service {
     private final AtomicLong configVersion = new AtomicLong(1L);
     private boolean blocked = false;
 
+    /** 高优告警通知去重锁与状态。 */
+    private final Object alertLock = new Object();
+    private String lastAlertSignature = "";
+    private long lastAlertAt = 0L;
+
+    /** 挂机安全护栏与卡死看门狗状态。 */
+    private volatile GuardPolicy.Decision currentGuardDecision = GuardPolicy.Decision.RUN;
+    private final Watchdog watchdog = new Watchdog();
+    private boolean softReloadInProgress = false;
+    private String lastStartedPageKey = "";
+
+    /** 无 Wi-Fi 拦截时的延迟启动/恢复状态（仅主线程读写）。 */
+    private boolean deferredStartPlan = false;
+    private boolean deferredOpenCurrentChapter = false;
+    private boolean deferredUnlockRefresh = false;
+    private String deferredUrl = "";
+    private String deferredCourse = "";
+    private String deferredChapter = "";
+
+    /** 原生学习计划调度器与后台单线程执行器。 */
+    private ExecutorService planExecutor;
+    private ExecutorService storageExecutor;
+    private QuizCacheStore quizCacheStore;
+    private ReviewQueueStore reviewQueueStore;
+    private final AtomicLong planGeneration = new AtomicLong(0L);
+    private boolean planModeActive = false;
+    private StudyPlanManager activePlan = new StudyPlanManager();
+    private StudyPlanManager.CourseSelection activeSelection = null;
+    private List<ChaoxingModels.Chapter> currentCourseCatalog = new ArrayList<ChaoxingModels.Chapter>();
+    private List<ChaoxingModels.Chapter> currentTargets = new ArrayList<ChaoxingModels.Chapter>();
+    private int currentChapterIndex = -1;
+    private String currentCourseEntryHref = "";
+    private String currentCourseFallbackEnc = "";
+    private long lastFinishedEpoch = -1L;
+    private String lastFinishedChapterId = "";
+    private Runnable pendingUnlockRunnable = null;
+    private int unlockRetryCount = 0;
+    private String unlockLastFinishedId = "";
+
     /** 统一轮换 JS 桥令牌与请求代际，并异步取消旧代际在途 XHR。 */
     private long rotateBridgeSession() {
         bridgeToken = NetGuard.newToken();
         long ep = xhrSession.advanceEpoch();
         activeEpoch = ep;
         return ep;
+    }
+
+    /** 通知正在运行的后台服务重新读取学习计划；服务未运行时安全无操作。 */
+    public static void notifyPlanUpdated(Context c) {
+        final StudyWebService s = INSTANCE;
+        if (s == null || s.destroyed) return;
+        final Handler mh = s.mainHandler;
+        if (mh == null) return;
+        mh.post(new Runnable() {
+            @Override
+            public void run() {
+                s.handlePlanUpdated();
+            }
+        });
     }
 
     public static void applyLive(Context c) {
@@ -113,6 +196,7 @@ public class StudyWebService extends Service {
                     patch.put("autoSubmit", o.optBoolean("autoSubmit", true));
                     patch.put("autoJump", o.optBoolean("autoJump", true));
                     patch.put("speed", o.optDouble("speed", 1.5));
+                    patch.put("quizCacheEnabled", o.optBoolean("quizCacheEnabled", true));
                     patch.put("configVersion", s.configVersion.incrementAndGet());
                     String js = "(function(){try{localStorage.setItem('cxConfig'," + JSONObject.quote(cfg)
                             + ");if(window.__cxApplyConfig){window.__cxApplyConfig(" + patch.toString()
@@ -132,9 +216,26 @@ public class StudyWebService extends Service {
             stopSelf();
             return;
         }
+        destroyed = false;
         INSTANCE = this;
         mainHandler = new Handler(Looper.getMainLooper());
         startedAt = SystemClock.elapsedRealtime();
+        planExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "whale-plan-runner");
+                t.setDaemon(true);
+                return t;
+            }
+        });
+        storageExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "whale-storage-io");
+                t.setDaemon(true);
+                return t;
+            }
+        });
         createChannel();
         loadUserScript();
         deviceProfile = DeviceProfile.detect(this);
@@ -144,16 +245,21 @@ public class StudyWebService extends Service {
         ticker = new Runnable() {
             @Override
             public void run() {
-                updateNotification(false);
+                if (destroyed) return;
+                if (!evaluateGuardTick()) return;
+                tickWatchdog();
                 tickFishLog();
-                if (mainHandler != null) mainHandler.postDelayed(this, 1000);
+                updateNotification(false);
+                if (!destroyed && mainHandler != null) mainHandler.postDelayed(this, 1000L);
             }
         };
     }
 
-    /** 播放中每秒累加看课时长，每 60 秒落盘一次（避免每秒写 SharedPreferences）。 */
+    /** 播放中每秒累加看课时长（护栏或安全验证暂停期间不计入），每 60 秒落盘一次。 */
     private void tickFishLog() {
-        if (StudyState.serviceRunning && StudyState.videoDur > 0 && !StudyState.videoPaused) {
+        boolean pausedByGuard = !StudyState.guardPauseReason.isEmpty() || StudyState.captchaAlert;
+        if (StudyState.serviceRunning && !pausedByGuard
+                && StudyState.videoDur > 0 && !StudyState.videoPaused) {
             fishSecAccum++;
         }
         long now = System.currentTimeMillis();
@@ -176,11 +282,26 @@ public class StudyWebService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+        if (blocked) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        String action = intent == null ? null : intent.getAction();
+        if (ACTION_STOP.equals(action)) {
             stoppedByUser = true;
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (ACTION_PLAN_UPDATED.equals(action)) {
+            if (webView != null) {
+                handlePlanUpdated();
+                return START_STICKY;
+            }
+            startForeground(NOTIFICATION_ID, buildNotification());
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
         startForeground(NOTIFICATION_ID, buildNotification());
         lastNotificationText = StudyState.notificationText();
         lastNotifyAt = SystemClock.uptimeMillis();
@@ -193,22 +314,897 @@ public class StudyWebService extends Service {
                 return START_NOT_STICKY;
             }
         }
-        if (intent != null && intent.hasExtra(EXTRA_URL)) {
+
+        if (ACTION_START_PLAN.equals(action)) {
+            resetSessionTransients();
+            clearDeferredUrl();
+            if (!evaluateGuardTick()) {
+                return START_NOT_STICKY;
+            }
+            startPlanFromCurrent();
+        } else if (intent != null && intent.hasExtra(EXTRA_URL)) {
+            resetSessionTransients();
+            stopPlanModeInternal();
             String url = intent.getStringExtra(EXTRA_URL);
             String course = intent.getStringExtra(EXTRA_COURSE);
             String chapter = intent.getStringExtra(EXTRA_CHAPTER);
-            startStudyUrl(url, course, chapter);
-        } else if (StudyState.currentUrl.isEmpty()) {
-            String saved = Prefs.sp(this).getString(Prefs.K_STUDY_URL, "");
-            if (!saved.isEmpty()) {
-                startStudyUrl(saved, Prefs.sp(this).getString(Prefs.K_STUDY_COURSE, ""),
-                        Prefs.sp(this).getString(Prefs.K_STUDY_CHAPTER, ""));
+            if (!evaluateGuardTick()) {
+                return START_NOT_STICKY;
+            }
+            openOrDeferSingleUrl(url, course, chapter);
+        } else if (StudyState.currentUrl.isEmpty() && !deferredStartPlan && deferredUrl.isEmpty()) {
+            if (!evaluateGuardTick()) {
+                return START_NOT_STICKY;
+            }
+            boolean wasPlanMode = Prefs.sp(this).getBoolean(K_STUDY_PLAN_MODE, false);
+            if (wasPlanMode && !Prefs.studyPlan(this).isEmpty()) {
+                startPlanFromCurrent();
+            } else {
+                String saved = Prefs.sp(this).getString(Prefs.K_STUDY_URL, "");
+                if (!saved.isEmpty()) {
+                    openOrDeferSingleUrl(saved,
+                            Prefs.sp(this).getString(Prefs.K_STUDY_COURSE, ""),
+                            Prefs.sp(this).getString(Prefs.K_STUDY_CHAPTER, ""));
+                } else if (!Prefs.studyPlan(this).isEmpty()) {
+                    startPlanFromCurrent();
+                }
             }
         }
+
+        updateNotification(true);
         mainHandler.removeCallbacks(ticker);
-        mainHandler.post(ticker);
+        mainHandler.postDelayed(ticker, 1000L);
         return START_STICKY;
     }
+
+    private void resetSessionTransients() {
+        startedAt = SystemClock.elapsedRealtime();
+        needLoginHandled = false;
+        StudyState.needLogin = false;
+        StudyState.captchaAlert = false;
+        StudyState.captchaDetail = "";
+        StudyState.lastError = "";
+        StudyState.lastQuizActivityAt = 0L;
+        StudyState.guardPauseReason = "";
+        watchdog.reset();
+        softReloadInProgress = false;
+    }
+
+    private void stopPlanModeInternal() {
+        planModeActive = false;
+        Prefs.sp(this).edit().putBoolean(K_STUDY_PLAN_MODE, false).apply();
+        planGeneration.incrementAndGet();
+        cancelPendingUnlockRefresh();
+        deferredStartPlan = false;
+        deferredOpenCurrentChapter = false;
+        activeSelection = null;
+        currentCourseCatalog = new ArrayList<ChaoxingModels.Chapter>();
+        currentTargets = new ArrayList<ChaoxingModels.Chapter>();
+        currentChapterIndex = -1;
+        currentCourseEntryHref = "";
+        currentCourseFallbackEnc = "";
+        StudyState.queueProgress = "";
+        StudyState.currentCourseKey = "";
+        StudyState.currentChapterId = "";
+    }
+
+    private void clearDeferredUrl() {
+        deferredUrl = "";
+        deferredCourse = "";
+        deferredChapter = "";
+    }
+
+    private void openOrDeferSingleUrl(String url, String course, String chapter) {
+        if (url == null || url.isEmpty()) return;
+        if (!NetGuard.isTrustedWebUrl(url)) {
+            StudyState.lastError = "章节链接不在可信学习通域名内，已拒绝打开";
+            StudyState.log(StudyState.lastError);
+            return;
+        }
+        if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+            deferredUrl = url;
+            deferredCourse = course == null ? "" : course;
+            deferredChapter = chapter == null ? "" : chapter;
+            StudyState.courseTitle = deferredCourse;
+            StudyState.chapterTitle = deferredChapter;
+            StudyState.status = StudyState.guardPauseReason;
+            StudyState.log("当前未连接 Wi-Fi，已暂停加载章节，连接 Wi-Fi 后自动开始");
+            return;
+        }
+        clearDeferredUrl();
+        startStudyUrl(url, course, chapter, false);
+    }
+
+    // ---------------------------------------------------------------- 护栏与看门狗
+
+    private GuardPolicy.Snapshot captureGuardSnapshot() {
+        boolean onWifi = false;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    if (caps != null) {
+                        onWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        int batteryPct = -1;
+        boolean isCharging = false;
+        try {
+            Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (bat != null) {
+                int level = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int scale = bat.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+                if (level >= 0 && scale > 0) {
+                    batteryPct = Math.max(0, Math.min(100, (int) Math.round(level * 100.0 / scale)));
+                }
+                int status = bat.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                int plugged = bat.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+                isCharging = (status == BatteryManager.BATTERY_STATUS_CHARGING
+                        || status == BatteryManager.BATTERY_STATUS_FULL
+                        || plugged > 0);
+            }
+        } catch (Throwable ignored) {}
+
+        long elapsedSec = Math.max(0L, (SystemClock.elapsedRealtime() - startedAt) / 1000L);
+        return new GuardPolicy.Snapshot(onWifi, batteryPct, isCharging, elapsedSec);
+    }
+
+    /**
+     * 评估挂机安全护栏。返回 false 表示服务已触发定时停止，调用方应中止后续本轮操作。
+     */
+    private boolean evaluateGuardTick() {
+        if (destroyed) return false;
+        GuardPolicy.Config cfg = Prefs.guardConfig(this);
+        GuardPolicy.Snapshot snap = captureGuardSnapshot();
+        GuardPolicy.Decision dec = GuardPolicy.evaluate(cfg, snap);
+        StudyState.timerRemainingSec = GuardPolicy.remainingSeconds(cfg, snap.elapsedSeconds);
+
+        GuardPolicy.Decision prev = currentGuardDecision;
+        currentGuardDecision = dec;
+
+        if (dec == GuardPolicy.Decision.STOP_TIMER_EXPIRED) {
+            StudyState.guardPauseReason = GuardPolicy.pauseReasonText(dec);
+            StudyState.status = "定时刷课已结束";
+            StudyState.log("定时刷课已结束，已达设定挂机时长，后台服务自动停止");
+            postAlertNotification("定时刷课已结束",
+                    "已达设定挂机时长，后台服务已自动停止", false, false);
+            flushFishLog(System.currentTimeMillis());
+            stoppedByUser = true;
+            stopSelf();
+            return false;
+        }
+
+        if (dec == GuardPolicy.Decision.PAUSE_NO_WIFI || dec == GuardPolicy.Decision.PAUSE_LOW_BATTERY) {
+            String reason = GuardPolicy.pauseReasonText(dec);
+            StudyState.guardPauseReason = reason;
+            if (prev != dec) {
+                StudyState.log("护栏已暂停播放：" + reason);
+                sendGuardPauseToJs(true, reason);
+                updateNotification(true);
+            }
+            return true;
+        }
+
+        // GuardPolicy.Decision.RUN
+        StudyState.guardPauseReason = "";
+        boolean transitionedToRun = (prev != GuardPolicy.Decision.RUN);
+        if (transitionedToRun) {
+            StudyState.log("护栏条件已恢复，继续后台学习");
+            if (!StudyState.captchaAlert) {
+                sendGuardPauseToJs(false, "");
+            }
+        }
+        // 无论是否刚发生状态切换，只要当前处于 RUN 且不阻断网络，即排空所有挂起的延迟任务，避免 Wi-Fi 抖动竞态
+        boolean drained = drainDeferredIfReady();
+        if (transitionedToRun || drained) {
+            updateNotification(true);
+        }
+        return true;
+    }
+
+    private boolean drainDeferredIfReady() {
+        if (destroyed || currentGuardDecision != GuardPolicy.Decision.RUN
+                || GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+            return false;
+        }
+        if (deferredStartPlan) {
+            deferredStartPlan = false;
+            startPlanFromCurrent();
+            return true;
+        }
+        if (!deferredUrl.isEmpty()) {
+            String u = deferredUrl;
+            String c = deferredCourse;
+            String ch = deferredChapter;
+            clearDeferredUrl();
+            startStudyUrl(u, c, ch, false);
+            return true;
+        }
+        if (deferredOpenCurrentChapter) {
+            deferredOpenCurrentChapter = false;
+            if (currentChapterIndex < 0 && !currentTargets.isEmpty()) {
+                currentChapterIndex = 0;
+            }
+            openTargetChapterAt(currentChapterIndex, planGeneration.get());
+            return true;
+        }
+        if (deferredUnlockRefresh) {
+            deferredUnlockRefresh = false;
+            executeUnlockRefresh(planGeneration.get());
+            return true;
+        }
+        return false;
+    }
+
+    private void sendGuardPauseToJs(boolean paused, String reason) {
+        if (webView == null) return;
+        try {
+            String js = "(function(){try{if(window.__cxGuardPause){window.__cxGuardPause("
+                    + paused + "," + JSONObject.quote(reason == null ? "" : reason)
+                    + ");}}catch(e){}})();";
+            webView.evaluateJavascript(js, null);
+        } catch (Throwable ignored) {}
+    }
+
+    private void tickWatchdog() {
+        boolean pausedByGuardOrCaptcha = !StudyState.guardPauseReason.isEmpty() || StudyState.captchaAlert;
+        Watchdog.Action action = watchdog.tick(
+                StudyState.serviceRunning,
+                pausedByGuardOrCaptcha,
+                StudyState.videoPaused,
+                StudyState.videoCur,
+                StudyState.videoDur,
+                System.currentTimeMillis(),
+                StudyState.lastQuizActivityAt);
+        if (action == Watchdog.Action.SOFT_RELOAD) {
+            int attempt = watchdog.reloadAttempts();
+            StudyState.log("播放停滞超过 90 秒，自动重载当前章节（第 " + attempt + " 次）");
+            if (!StudyState.currentUrl.isEmpty() && !GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                startStudyUrl(StudyState.currentUrl, StudyState.courseTitle, StudyState.chapterTitle, true);
+            }
+        } else if (action == Watchdog.Action.ALERT_STALLED) {
+            StudyState.log("后台刷课疑似卡死：自动重载 2 次后视频仍未推进");
+            postAlertNotification("后台刷课疑似卡死",
+                    "自动重载 2 次后视频仍未推进，请检查网络或章节状态", false, false);
+        }
+    }
+
+    // ---------------------------------------------------------------- 原生计划调度器
+
+    private static ChaoxingModels.Course toCourse(StudyPlanManager.CourseSelection sel) {
+        ChaoxingModels.Course c = new ChaoxingModels.Course();
+        if (sel == null) return c;
+        c.title = sel.title == null ? "" : sel.title;
+        c.teacher = sel.teacher == null ? "" : sel.teacher;
+        c.courseId = sel.courseId == null ? "" : sel.courseId;
+        c.clazzId = sel.clazzId == null ? "" : sel.clazzId;
+        c.cpi = sel.cpi == null ? "" : sel.cpi;
+        c.entryHref = sel.entryHref == null ? "" : sel.entryHref;
+        return c;
+    }
+
+    private void updateQueueProgress(StudyPlanManager plan) {
+        if (plan == null || plan.size() <= 1) {
+            StudyState.queueProgress = "";
+            return;
+        }
+        int pos = Math.min(plan.size(), Math.max(1, plan.currentIndex() + 1));
+        StudyState.queueProgress = "第 " + pos + "/" + plan.size() + " 门";
+    }
+
+    private String readChaoxingCookie(String primaryUrl) {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            cm.flush();
+            if (primaryUrl != null && !primaryUrl.isEmpty()) {
+                String c = cm.getCookie(primaryUrl);
+                if (c != null && !c.trim().isEmpty()) return c;
+            }
+            String c = cm.getCookie("https://mooc1.chaoxing.com/");
+            if (c != null && !c.trim().isEmpty()) return c;
+            c = cm.getCookie("https://chaoxing.com/");
+            return c == null ? "" : c;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private void startPlanFromCurrent() {
+        if (destroyed) return;
+        cancelPendingUnlockRefresh();
+        deferredStartPlan = false;
+        deferredOpenCurrentChapter = false;
+        planModeActive = true;
+
+        activePlan = Prefs.studyPlan(this);
+        if (activePlan.isEmpty()) {
+            Prefs.sp(this).edit().putBoolean(K_STUDY_PLAN_MODE, false).apply();
+            StudyState.queueProgress = "";
+            StudyState.currentCourseKey = "";
+            StudyState.currentChapterId = "";
+            StudyState.status = "学习计划为空";
+            StudyState.log("学习计划为空，已停止后台服务");
+            stoppedByUser = true;
+            stopSelf();
+            return;
+        }
+        Prefs.sp(this).edit().putBoolean(K_STUDY_PLAN_MODE, true).apply();
+        if (activePlan.current() == null) {
+            activePlan.resetCursor();
+            Prefs.saveStudyPlan(this, activePlan);
+        }
+        updateQueueProgress(activePlan);
+
+        final StudyPlanManager.CourseSelection sel = activePlan.current();
+        if (sel == null) {
+            stoppedByUser = true;
+            stopSelf();
+            return;
+        }
+        activeSelection = sel;
+        currentCourseCatalog = new ArrayList<ChaoxingModels.Chapter>();
+        currentTargets = new ArrayList<ChaoxingModels.Chapter>();
+        currentChapterIndex = -1;
+        currentCourseEntryHref = sel.entryHref == null ? "" : sel.entryHref;
+        currentCourseFallbackEnc = "";
+        lastFinishedEpoch = -1L;
+        lastFinishedChapterId = "";
+
+        StudyState.currentCourseKey = sel.courseKey;
+        StudyState.currentChapterId = "";
+        StudyState.courseTitle = sel.title;
+        StudyState.chapterTitle = "";
+
+        if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+            deferredStartPlan = true;
+            StudyState.status = StudyState.guardPauseReason;
+            StudyState.log("当前未连接 Wi-Fi，计划已挂起等待 Wi-Fi：" + sel.title);
+            updateNotification(true);
+            return;
+        }
+
+        StudyState.status = "正在读取课程目录…";
+        StudyState.log("开始计划课程：" + sel.title
+                + (StudyState.queueProgress.isEmpty() ? "" : "（" + StudyState.queueProgress + "）"));
+        updateNotification(true);
+
+        final long gen = planGeneration.incrementAndGet();
+        final ChaoxingModels.Course course = toCourse(sel);
+        final String cookie = readChaoxingCookie(STUDENTCOURSE_COOKIE_URL);
+        final ExecutorService exec = planExecutor;
+        if (exec == null || exec.isShutdown()) return;
+
+        try {
+            exec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (destroyed || gen != planGeneration.get()) return;
+                    if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                        postToMain(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (destroyed || gen != planGeneration.get()) return;
+                                if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                                    deferredStartPlan = true;
+                                    StudyState.status = StudyState.guardPauseReason;
+                                } else {
+                                    startPlanFromCurrent();
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    final ChaoxingModels.ChapterParseResult res =
+                            ChaoxingModels.fetchChaptersNative(course, cookie, DESKTOP_UA);
+                    postToMain(new Runnable() {
+                        @Override
+                        public void run() {
+                            onCourseChaptersLoaded(gen, sel, res);
+                        }
+                    });
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void onCourseChaptersLoaded(long gen, StudyPlanManager.CourseSelection sel,
+                                        ChaoxingModels.ChapterParseResult res) {
+        if (destroyed || gen != planGeneration.get()) return;
+        if (res == null) {
+            StudyState.log("读取课程目录异常，跳过当前课程");
+            advanceToNextCourseOrFinish();
+            return;
+        }
+        if ("need_login".equals(res.error)) {
+            handleNeedLogin();
+            return;
+        }
+        if (res.error != null && !res.error.isEmpty()) {
+            if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                deferredStartPlan = true;
+                StudyState.status = StudyState.guardPauseReason;
+                return;
+            }
+            StudyState.lastError = "读取目录失败：" + res.error;
+            StudyState.log(StudyState.lastError + "，切换下一门课程");
+            advanceToNextCourseOrFinish();
+            return;
+        }
+        if (res.entryHref != null && !res.entryHref.isEmpty()) {
+            currentCourseEntryHref = res.entryHref;
+        }
+        if (res.enc != null && !res.enc.isEmpty()) {
+            currentCourseFallbackEnc = res.enc;
+        }
+        currentCourseCatalog = new ArrayList<ChaoxingModels.Chapter>(res.chapters);
+        List<ChaoxingModels.Chapter> targets = ChaoxingModels.resolveTargetChapters(
+                res.chapters, sel.selectionMode, sel.selectedChapterIdSet());
+        if (targets.isEmpty()) {
+            StudyState.log("课程「" + sel.title + "」当前无待学章节，自动切换下一门");
+            advanceToNextCourseOrFinish();
+            return;
+        }
+        currentTargets = targets;
+        currentChapterIndex = 0;
+        openTargetChapterAt(0, gen);
+    }
+
+    private void openTargetChapterAt(final int idx, final long expectedGen) {
+        if (destroyed || expectedGen != planGeneration.get()) return;
+        if (activeSelection == null || idx < 0 || idx >= currentTargets.size()) {
+            advanceToNextCourseOrFinish();
+            return;
+        }
+        if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+            deferredOpenCurrentChapter = true;
+            StudyState.status = StudyState.guardPauseReason;
+            return;
+        }
+        deferredOpenCurrentChapter = false;
+
+        final StudyPlanManager.CourseSelection sel = activeSelection;
+        final ChaoxingModels.Chapter ch = currentTargets.get(idx);
+        final ChaoxingModels.Course course = toCourse(sel);
+        final String fallbackEntryHref = currentCourseEntryHref;
+        final String fallbackEnc = currentCourseFallbackEnc;
+
+        StudyState.currentCourseKey = sel.courseKey;
+        StudyState.currentChapterId = ch.id == null ? "" : ch.id;
+        StudyState.courseTitle = sel.title;
+        StudyState.chapterTitle = ch.title == null ? "" : ch.title;
+        StudyState.status = "正在获取章节学习凭据…";
+        updateNotification(true);
+
+        final String cookie = readChaoxingCookie(CardsEnc.CARDS_ENDPOINT);
+        final ExecutorService exec = planExecutor;
+        if (exec == null || exec.isShutdown()) return;
+
+        try {
+            exec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (destroyed || expectedGen != planGeneration.get()) return;
+                    if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                        postToMain(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (destroyed || expectedGen != planGeneration.get()) return;
+                                if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                                    deferredOpenCurrentChapter = true;
+                                    StudyState.status = StudyState.guardPauseReason;
+                                } else {
+                                    int targetIdx = currentChapterIndex;
+                                    if (targetIdx < 0 && !currentTargets.isEmpty()) {
+                                        targetIdx = 0;
+                                        currentChapterIndex = 0;
+                                    }
+                                    openTargetChapterAt(targetIdx, expectedGen);
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    final CardsEnc.FetchResult r = CardsEnc.fetch(
+                            course.courseId, course.clazzId, ch.id, course.cpi, cookie, DESKTOP_UA);
+                    final boolean cardsNeedLogin = CardsEnc.looksLikeLogin(r.finalUrl, r.body);
+                    final String freshEnc = r.ok ? CardsEnc.extractEnc(r.body) : "";
+                    final String studyUrl = !freshEnc.isEmpty()
+                            ? ChaoxingModels.buildStudyUrl(course, ch, freshEnc, ch.id, fallbackEntryHref)
+                            : ChaoxingModels.buildStudyUrl(course, ch, fallbackEnc, "", fallbackEntryHref);
+                    postToMain(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (destroyed || expectedGen != planGeneration.get()) return;
+                            if (cardsNeedLogin && freshEnc.isEmpty()) {
+                                handleNeedLogin();
+                                return;
+                            }
+                            if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                                deferredOpenCurrentChapter = true;
+                                StudyState.status = StudyState.guardPauseReason;
+                                return;
+                            }
+                            if (freshEnc.isEmpty()) {
+                                StudyState.log("未从 knowledge/cards 取到 enc，已使用目录入口凭据回退");
+                            }
+                            if (studyUrl == null || studyUrl.isEmpty() || !NetGuard.isTrustedWebUrl(studyUrl)) {
+                                StudyState.log("章节地址无效或不受信任，跳过章节：" + ch.title);
+                                advanceChapterOrCourseAfterFinish(ch.id);
+                                return;
+                            }
+                            startStudyUrl(studyUrl, sel.title, ch.title, false);
+                        }
+                    });
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void handleChapterFinished(long cbEpoch, String chapterId, String reason) {
+        if (destroyed || cbEpoch <= 0L || cbEpoch != activeEpoch || cbEpoch == lastFinishedEpoch) {
+            return;
+        }
+        lastFinishedEpoch = cbEpoch;
+        String effectiveId = !chapterId.isEmpty() ? chapterId : StudyState.currentChapterId;
+        lastFinishedChapterId = effectiveId;
+
+        if (!planModeActive || activeSelection == null) {
+            StudyState.log("当前章节已完成" + (reason.isEmpty() ? "" : "（" + reason + "）"));
+            return;
+        }
+        String chName = StudyState.chapterTitle.isEmpty() ? effectiveId : StudyState.chapterTitle;
+        StudyState.log("章节已完成：" + chName + (reason.isEmpty() ? "" : "（" + reason + "）"));
+        advanceChapterOrCourseAfterFinish(effectiveId);
+    }
+
+    private void advanceChapterOrCourseAfterFinish(String finishedChapterId) {
+        if (destroyed || !planModeActive || activeSelection == null) return;
+        if (currentChapterIndex + 1 < currentTargets.size()) {
+            currentChapterIndex++;
+            openTargetChapterAt(currentChapterIndex, planGeneration.get());
+            return;
+        }
+        if (activeSelection.sequentialUnlock) {
+            startSequentialUnlockRefresh(finishedChapterId);
+            return;
+        }
+        advanceToNextCourseOrFinish();
+    }
+
+    private void startSequentialUnlockRefresh(String finishedChapterId) {
+        cancelPendingUnlockRefresh();
+        unlockRetryCount = 0;
+        unlockLastFinishedId = finishedChapterId == null ? "" : finishedChapterId;
+        scheduleUnlockRefreshStep(planGeneration.get());
+    }
+
+    private void scheduleUnlockRefreshStep(final long gen) {
+        if (destroyed || gen != planGeneration.get() || activeSelection == null) return;
+        if (unlockRetryCount >= UNLOCK_BACKOFF_MS.length) {
+            StudyState.log("闯关受阻：重试 3 次后下一节仍未解锁，跳过本课");
+            postAlertNotification("闯关受阻：下一节尚未解锁",
+                    "可能存在未提交测验或教师定时开放，已跳过本课", false, false);
+            advanceToNextCourseOrFinish();
+            return;
+        }
+        long delayMs = UNLOCK_BACKOFF_MS[unlockRetryCount];
+        int attemptNo = unlockRetryCount + 1;
+        StudyState.status = "等待下一节解锁（第 " + attemptNo + "/3 次刷新）…";
+        StudyState.log("闯关模式：" + (delayMs / 1000L) + " 秒后刷新目录检查新解锁章节（第 "
+                + attemptNo + "/3 次）");
+        updateNotification(true);
+
+        pendingUnlockRunnable = new Runnable() {
+            @Override
+            public void run() {
+                pendingUnlockRunnable = null;
+                executeUnlockRefresh(gen);
+            }
+        };
+        if (mainHandler != null) {
+            mainHandler.postDelayed(pendingUnlockRunnable, delayMs);
+        }
+    }
+
+    private boolean abortUnlockIfSequentialDisabled() {
+        if (activeSelection == null) return true;
+        StudyPlanManager latest = Prefs.studyPlan(this);
+        StudyPlanManager.CourseSelection latestSel = latest.get(activeSelection.courseKey);
+        if (latestSel == null) {
+            cancelPendingUnlockRefresh();
+            activePlan = latest;
+            if (activePlan.isEmpty()) {
+                handlePlanUpdated();
+                return true;
+            }
+            StudyState.log("当前课程已从学习计划移除，立即切换下一门有效课程");
+            if (activePlan.current() == null) {
+                activePlan.resetCursor();
+                Prefs.saveStudyPlan(this, activePlan);
+            }
+            startPlanFromCurrent();
+            return true;
+        }
+        if (!latestSel.sequentialUnlock) {
+            cancelPendingUnlockRefresh();
+            activePlan = latest;
+            List<StudyPlanManager.CourseSelection> all = activePlan.items();
+            for (int i = 0; i < all.size(); i++) {
+                if (activeSelection.courseKey.equals(all.get(i).courseKey)) {
+                    activePlan.setCurrentIndex(i);
+                    break;
+                }
+            }
+            activeSelection = latestSel;
+            StudyState.log("本课已关闭闯关模式，结束解锁等待并切换下一门课程");
+            advanceToNextCourseOrFinish();
+            return true;
+        }
+        return false;
+    }
+
+    private void executeUnlockRefresh(final long gen) {
+        if (destroyed || gen != planGeneration.get() || activeSelection == null) return;
+        if (abortUnlockIfSequentialDisabled()) return;
+        if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+            deferredUnlockRefresh = true;
+            StudyState.status = StudyState.guardPauseReason;
+            return;
+        }
+        deferredUnlockRefresh = false;
+        unlockRetryCount++;
+
+        final StudyPlanManager.CourseSelection sel = activeSelection;
+        final ChaoxingModels.Course course = toCourse(sel);
+        final String justFinished = unlockLastFinishedId;
+        final String cookie = readChaoxingCookie(STUDENTCOURSE_COOKIE_URL);
+        final ExecutorService exec = planExecutor;
+        if (exec == null || exec.isShutdown()) return;
+
+        try {
+            exec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (destroyed || gen != planGeneration.get()) return;
+                    if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                        postToMain(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (destroyed || gen != planGeneration.get()) return;
+                                unlockRetryCount = Math.max(0, unlockRetryCount - 1);
+                                if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                                    deferredUnlockRefresh = true;
+                                    StudyState.status = StudyState.guardPauseReason;
+                                } else {
+                                    executeUnlockRefresh(gen);
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    final ChaoxingModels.ChapterParseResult res =
+                            ChaoxingModels.fetchChaptersNative(course, cookie, DESKTOP_UA);
+                    postToMain(new Runnable() {
+                        @Override
+                        public void run() {
+                            onUnlockRefreshResult(gen, sel, justFinished, res);
+                        }
+                    });
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void onUnlockRefreshResult(long gen, StudyPlanManager.CourseSelection sel,
+                                       String justFinished, ChaoxingModels.ChapterParseResult res) {
+        if (destroyed || gen != planGeneration.get() || activeSelection == null) return;
+        if (abortUnlockIfSequentialDisabled()) return;
+        if (res != null && "need_login".equals(res.error)) {
+            handleNeedLogin();
+            return;
+        }
+        if (res == null || (res.error != null && !res.error.isEmpty())) {
+            if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                unlockRetryCount = Math.max(0, unlockRetryCount - 1);
+                deferredUnlockRefresh = true;
+                StudyState.status = StudyState.guardPauseReason;
+                return;
+            }
+            StudyState.log("闯关刷新目录失败：" + (res == null ? "空响应" : res.error));
+            scheduleUnlockRefreshStep(gen);
+            return;
+        }
+        if (res.entryHref != null && !res.entryHref.isEmpty()) {
+            currentCourseEntryHref = res.entryHref;
+        }
+        if (res.enc != null && !res.enc.isEmpty()) {
+            currentCourseFallbackEnc = res.enc;
+        }
+        currentCourseCatalog = new ArrayList<ChaoxingModels.Chapter>(res.chapters);
+
+        StudyPlanManager.UnlockOutcome out =
+                StudyPlanManager.evaluateUnlockRefresh(res.chapters, justFinished);
+        if (out.state == StudyPlanManager.UnlockState.NEXT_CHAPTER && out.nextChapter != null) {
+            cancelPendingUnlockRefresh();
+            currentTargets.add(out.nextChapter);
+            currentChapterIndex = currentTargets.size() - 1;
+            StudyState.log("闯关解锁成功，进入下一节：" + out.nextChapter.title);
+            openTargetChapterAt(currentChapterIndex, gen);
+        } else if (out.state == StudyPlanManager.UnlockState.ALL_FINISHED) {
+            cancelPendingUnlockRefresh();
+            StudyState.log("课程「" + sel.title + "」全部章节已学完");
+            advanceToNextCourseOrFinish();
+        } else {
+            scheduleUnlockRefreshStep(gen);
+        }
+    }
+
+    private void cancelPendingUnlockRefresh() {
+        if (mainHandler != null && pendingUnlockRunnable != null) {
+            mainHandler.removeCallbacks(pendingUnlockRunnable);
+        }
+        pendingUnlockRunnable = null;
+        deferredUnlockRefresh = false;
+        unlockRetryCount = 0;
+    }
+
+    private void advanceToNextCourseOrFinish() {
+        if (destroyed) return;
+        cancelPendingUnlockRefresh();
+        StudyPlanManager.CourseSelection next = activePlan.advanceNext();
+        Prefs.saveStudyPlan(this, activePlan);
+        if (next != null) {
+            startPlanFromCurrent();
+            return;
+        }
+        flushFishLog(System.currentTimeMillis());
+        activePlan.resetCursor();
+        Prefs.saveStudyPlan(this, activePlan);
+        StudyState.queueProgress = "";
+        StudyState.currentCourseKey = "";
+        StudyState.currentChapterId = "";
+        StudyState.status = "刷课任务已全部完成";
+        StudyState.log("刷课任务已全部完成，自动停止后台服务");
+        postAlertNotification("刷课任务已全部完成",
+                "已选课程与章节已全部学完，后台服务已自动停止", false, false);
+        stoppedByUser = true;
+        stopSelf();
+    }
+
+    private void handlePlanUpdated() {
+        if (destroyed) return;
+        StudyPlanManager latest = Prefs.studyPlan(this);
+        if (!planModeActive) {
+            StudyState.queueProgress = "";
+            updateNotification(true);
+            return;
+        }
+        if (latest.isEmpty()) {
+            planGeneration.incrementAndGet();
+            cancelPendingUnlockRefresh();
+            activePlan = latest;
+            activeSelection = null;
+            currentTargets = new ArrayList<ChaoxingModels.Chapter>();
+            currentCourseCatalog = new ArrayList<ChaoxingModels.Chapter>();
+            currentChapterIndex = -1;
+            StudyState.queueProgress = "";
+            StudyState.currentCourseKey = "";
+            StudyState.currentChapterId = "";
+            StudyState.status = "学习计划已清空";
+            StudyState.log("学习计划已清空，后台服务自动停止");
+            stoppedByUser = true;
+            stopSelf();
+            return;
+        }
+
+        String runningCourseKey = StudyState.currentCourseKey == null ? "" : StudyState.currentCourseKey;
+        StudyPlanManager.CourseSelection updatedSel =
+                runningCourseKey.isEmpty() ? null : latest.get(runningCourseKey);
+        activePlan = latest;
+        if (updatedSel == null) {
+            StudyState.log("当前课程已从学习计划移除，立即切换下一门有效课程");
+            if (activePlan.current() == null) {
+                activePlan.resetCursor();
+                Prefs.saveStudyPlan(this, activePlan);
+            }
+            startPlanFromCurrent();
+            return;
+        }
+
+        // 确保计划游标与正在执行的课程索引保持同步，并刷新队列进度
+        List<StudyPlanManager.CourseSelection> all = activePlan.items();
+        for (int i = 0; i < all.size(); i++) {
+            if (runningCourseKey.equals(all.get(i).courseKey)) {
+                if (activePlan.currentIndex() != i) {
+                    activePlan.setCurrentIndex(i);
+                    Prefs.saveStudyPlan(this, activePlan);
+                }
+                break;
+            }
+        }
+        activeSelection = updatedSel;
+        updateQueueProgress(activePlan);
+        updateNotification(true);
+
+        if ((pendingUnlockRunnable != null || deferredUnlockRefresh) && !updatedSel.sequentialUnlock) {
+            cancelPendingUnlockRefresh();
+            StudyState.log("本课已关闭闯关模式，结束解锁等待并切换下一门课程");
+            advanceToNextCourseOrFinish();
+            return;
+        }
+
+        // 若目录已缓存，立即按最新选择刷新目标章节列表；若当前章节在 CUSTOM 模式下被取消勾选则立刻跳转
+        String runningChapterId = StudyState.currentChapterId == null ? "" : StudyState.currentChapterId;
+        boolean uncheckedInCustom = StudyPlanManager.MODE_CUSTOM.equals(updatedSel.selectionMode)
+                && !runningChapterId.isEmpty()
+                && !updatedSel.selectedChapterIdSet().contains(runningChapterId);
+
+        if (!currentCourseCatalog.isEmpty()) {
+            List<ChaoxingModels.Chapter> newTargets = ChaoxingModels.resolveTargetChapters(
+                    currentCourseCatalog, updatedSel.selectionMode, updatedSel.selectedChapterIdSet());
+            if (!uncheckedInCustom) {
+                int newIdx = indexOfChapter(newTargets, runningChapterId);
+                currentTargets = newTargets;
+                if (newIdx >= 0) {
+                    currentChapterIndex = newIdx;
+                } else if (deferredOpenCurrentChapter && !newTargets.isEmpty()) {
+                    currentChapterIndex = 0;
+                } else {
+                    currentChapterIndex = -1; // 若为 -1 且已在播放，本章播完后将从 newTargets[0] 继续
+                }
+                return;
+            }
+            StudyState.log("当前章节已从计划取消勾选，立即切换下一目标章节");
+            cancelPendingUnlockRefresh();
+            long gen = planGeneration.incrementAndGet();
+            if (!newTargets.isEmpty()) {
+                currentTargets = newTargets;
+                currentChapterIndex = 0;
+                openTargetChapterAt(0, gen);
+            } else {
+                advanceToNextCourseOrFinish();
+            }
+        } else if (uncheckedInCustom) {
+            StudyState.log("当前章节已从计划取消勾选，重新载入当前课程目标");
+            startPlanFromCurrent();
+        }
+    }
+
+    private static int indexOfChapter(List<ChaoxingModels.Chapter> list, String chapterId) {
+        if (list == null || chapterId == null || chapterId.isEmpty()) return -1;
+        for (int i = 0; i < list.size(); i++) {
+            ChaoxingModels.Chapter ch = list.get(i);
+            if (ch != null && chapterId.equals(ch.id)) return i;
+        }
+        return -1;
+    }
+
+    private void handleCaptchaDetected(long cbEpoch, String detail) {
+        if (destroyed || cbEpoch <= 0L || cbEpoch != activeEpoch) return;
+        StudyState.captchaAlert = true;
+        StudyState.captchaDetail = detail == null ? "" : detail;
+        StudyState.status = "检测到安全验证，已暂停";
+        StudyState.log("检测到安全验证 / 滑块"
+                + (StudyState.captchaDetail.isEmpty() ? "" : "：" + StudyState.captchaDetail));
+        sendGuardPauseToJs(true, "captcha");
+        postAlertNotification("检测到安全验证 / 滑块",
+                "已暂停后台播放，请返回 App 查看或前往学习通完成验证", false, true);
+        updateNotification(true);
+    }
+
+    private void postToMain(Runnable r) {
+        final Handler mh = mainHandler;
+        if (mh != null && !destroyed) {
+            mh.post(r);
+        }
+    }
+
+    // ---------------------------------------------------------------- 脚本与 WebView
 
     private void loadUserScript() {
         try (InputStream is = getAssets().open("userscript.js");
@@ -267,6 +1263,13 @@ public class StudyWebService extends Service {
                     super.onPageStarted(view, url, favicon);
                     // 页面开始导航立即作废旧页令牌并取消旧页在途 XHR（防切页加载期串台）
                     rotateBridgeSession();
+                    String pageKey = stripFragment(url);
+                    if (!softReloadInProgress && !pageKey.isEmpty() && !pageKey.equals(lastStartedPageKey)) {
+                        watchdog.onPageChanged();
+                    }
+                    if (!pageKey.isEmpty()) {
+                        lastStartedPageKey = pageKey;
+                    }
                     if (url != null) StudyState.currentUrl = url;
                     if (isLoginUrl(url)) handleNeedLogin();
                 }
@@ -274,6 +1277,7 @@ public class StudyWebService extends Service {
                 @Override
                 public void onPageFinished(WebView view, String url) {
                     super.onPageFinished(view, url);
+                    softReloadInProgress = false;
                     try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
                     if (url == null) return;
                     if (isLoginUrl(url)) {
@@ -332,6 +1336,12 @@ public class StudyWebService extends Service {
         }
     }
 
+    private static String stripFragment(String url) {
+        if (url == null) return "";
+        int idx = url.indexOf('#');
+        return idx >= 0 ? url.substring(0, idx) : url;
+    }
+
     private boolean isLoginUrl(String url) {
         if (url == null) return false;
         return url.contains("passport2.chaoxing.com") || url.contains("passport.chaoxing.com")
@@ -339,19 +1349,33 @@ public class StudyWebService extends Service {
     }
 
     private void handleNeedLogin() {
-        if (needLoginHandled) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            postToMain(new Runnable() {
+                @Override
+                public void run() {
+                    handleNeedLogin();
+                }
+            });
+            return;
+        }
+        if (needLoginHandled || destroyed) return;
         needLoginHandled = true;
+        planGeneration.incrementAndGet();
+        cancelPendingUnlockRefresh();
         StudyState.needLogin = true;
         StudyState.lastError = "学习通登录已失效，请回 App 重新扫码登录";
         StudyState.status = "登录已失效";
         StudyState.log(StudyState.lastError);
+        postAlertNotification("学习通登录已失效", "请点击返回 App 重新扫码登录", true, false);
         updateNotification(true);
-        mainHandler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                stopSelf();
-            }
-        }, 1200);
+        if (mainHandler != null) {
+            mainHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    stopSelf();
+                }
+            }, 1200);
+        }
     }
 
     private void injectStudy(WebView view, String url) {
@@ -368,15 +1392,38 @@ public class StudyWebService extends Service {
                 + "try{localStorage.setItem('cxMigV105','1');"
                 + "localStorage.setItem('cxConfig'," + cfgLiteral + ");}catch(e){}"
                 + "window.__cxConfigVersion=" + cfgVer + ";"
+                + "window.__cxPlanMode=" + (planModeActive ? "true" : "false") + ";"
                 + "window.__cxRules=" + (deviceProfile == null ? "{}" : deviceProfile.rulesJson) + ";"
                 + "window.__cxBridge={status:function(s){try{AndroidBridge.studyStatusRaw(__wt,String(s));}catch(e){}},"
                 + "log:function(m,l){try{AndroidBridge.studyLogRaw(__wt,String(m),String(l));}catch(e){}},"
-                + "progress:function(c,d,p){try{AndroidBridge.studyProgressRaw(__wt,c|0,d|0,!!p);}catch(e){}}};"
-                // 二次注入覆盖 __gmPending 前，先对旧代际残留请求回调错误，避免旧协程 Promise 永不 settle 锁死状态
+                + "progress:function(c,d,p){try{AndroidBridge.studyProgressRaw(__wt,c|0,d|0,!!p);}catch(e){}},"
+                + "chapterFinished:function(cid,r){try{AndroidBridge.chapterFinishedRaw(__wt,String(cid||''),String(r||''));}catch(e){}},"
+                + "captchaDetected:function(d){try{AndroidBridge.captchaDetectedRaw(__wt,String(d||''));}catch(e){}},"
+                + "quizActivity:function(){try{AndroidBridge.quizActivityRaw(__wt);}catch(e){}},"
+                + "cacheLookup:function(fp,cb){var run=function(done){var id='';try{id='c'+__ep+'_'+(++cseq);"
+                + "window.__quizCachePending[id]=done;"
+                + "AndroidBridge.quizCacheLookupRaw(__wt,__ep,id,String(fp||''));}"
+                + "catch(e){if(id&&window.__quizCachePending){delete window.__quizCachePending[id];}"
+                + "try{done(null);}catch(_){}}};"
+                + "if(typeof cb==='function'){run(cb);return;}"
+                + "return new Promise(function(resolve){run(resolve);});},"
+                + "cachePut:function(entry){try{AndroidBridge.quizCachePutRaw(__wt,"
+                + "typeof entry==='string'?entry:JSON.stringify(entry||{}));}catch(e){}},"
+                + "recordReview:function(item){try{AndroidBridge.recordReviewRaw(__wt,"
+                + "typeof item==='string'?item:JSON.stringify(item||{}));}catch(e){}}};"
+                // 二次注入覆盖 __gmPending / __quizCachePending 前，先排空旧代际残留回调，避免旧协程 Promise 永不 settle
                 + "try{var __oldP=window.__gmPending;if(__oldP&&typeof __oldP==='object'){"
                 + "Object.keys(__oldP).forEach(function(k){var o=__oldP[k];delete __oldP[k];"
                 + "try{if(o&&o.onerror)o.onerror({error:'epoch_replaced'});}catch(_){}});}}catch(_){}"
-                + "var seq=0;window.__gmEpoch=__ep;window.__gmPending={};"
+                + "try{var __oldC=window.__quizCachePending;if(__oldC&&typeof __oldC==='object'){"
+                + "Object.keys(__oldC).forEach(function(k){var fn=__oldC[k];delete __oldC[k];"
+                + "try{if(typeof fn==='function')fn(null);}catch(_){}});}}catch(_){}"
+                + "var seq=0;var cseq=0;window.__gmEpoch=__ep;window.__gmPending={};window.__quizCachePending={};"
+                + "window.__quizCacheDone=function(ep,id,hitJson){if(ep!==window.__gmEpoch)return;"
+                + "var fn=window.__quizCachePending[id];if(!fn)return;"
+                + "delete window.__quizCachePending[id];var parsed=null;"
+                + "try{if(hitJson)parsed=JSON.parse(hitJson);}catch(_){parsed=null;}"
+                + "try{fn(parsed);}catch(_){}};"
                 + "window.GM_xmlhttpRequest=function(opts){try{var id='e'+__ep+'_'+(++seq);window.__gmPending[id]=opts||{};"
                 + "var hdrs=JSON.stringify((opts&&opts.headers)||{});"
                 + "AndroidBridge.gmXhrRaw(__wt,__ep,id,(opts&&opts.method)||'GET',(opts&&opts.url)||'',"
@@ -392,12 +1439,18 @@ public class StudyWebService extends Service {
                 .replace("AndroidBridge.studyLog(", "__cxBridge.log(")
                 .replace("AndroidBridge.studyProgress(", "__cxBridge.progress(");
         view.evaluateJavascript(prelude + script, null);
+        // 若当前处于护栏暂停或安全验证暂停状态，新注入页面立即同步暂停指令
+        if (StudyState.captchaAlert) {
+            sendGuardPauseToJs(true, "captcha");
+        } else if (!StudyState.guardPauseReason.isEmpty()) {
+            sendGuardPauseToJs(true, StudyState.guardPauseReason);
+        }
         if (!url.equals(lastDiagUrl)) {
             lastDiagUrl = url;
             mainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    if (webView == null) return;
+                    if (webView == null || destroyed) return;
                     String probe = "(function(){try{var fs=Array.from(document.querySelectorAll('iframe')).map(function(f){"
                             + "return (f.id||'?')+'@'+String(f.src||f.getAttribute('data')||'').slice(0,60)});"
                             + "var body=document.body?String(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,50):'';"
@@ -411,10 +1464,18 @@ public class StudyWebService extends Service {
     }
 
     private void startStudyUrl(String url, String course, String chapter) {
+        startStudyUrl(url, course, chapter, false);
+    }
+
+    private void startStudyUrl(String url, String course, String chapter, boolean isSoftReload) {
         if (url == null || url.isEmpty()) return;
         if (!NetGuard.isTrustedWebUrl(url)) {
             StudyState.lastError = "章节链接不在可信学习通域名内，已拒绝打开";
             StudyState.log(StudyState.lastError);
+            return;
+        }
+        if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+            StudyState.status = StudyState.guardPauseReason;
             return;
         }
         needLoginHandled = false;
@@ -422,13 +1483,19 @@ public class StudyWebService extends Service {
         StudyState.lastError = "";
         StudyState.courseTitle = course == null ? "" : course;
         StudyState.chapterTitle = chapter == null ? "" : chapter;
-        StudyState.status = "正在打开章节页面…";
+        StudyState.status = isSoftReload ? "正在自动重载当前章节…" : "正在打开章节页面…";
         StudyState.videoCur = 0;
         StudyState.videoDur = 0;
         StudyState.videoPercent = -1;
         StudyState.videoPaused = true;
         StudyState.currentUrl = url;
         StudyState.scriptInjectedAt = 0;
+        if (!isSoftReload) {
+            softReloadInProgress = false;
+            watchdog.onPageChanged();
+            StudyState.captchaAlert = false;
+            StudyState.captchaDetail = "";
+        }
         Prefs.sp(this).edit()
                 .putString(Prefs.K_STUDY_URL, url)
                 .putString(Prefs.K_STUDY_COURSE, StudyState.courseTitle)
@@ -437,10 +1504,18 @@ public class StudyWebService extends Service {
         if (webView != null) {
             rotateBridgeSession();
             webView.stopLoading();
+            if (isSoftReload) {
+                softReloadInProgress = true;
+                watchdog.onSoftReload();
+            }
             webView.loadUrl(url);
+        } else if (isSoftReload) {
+            watchdog.onSoftReload();
         }
-        StudyState.log("开始后台学习：" + StudyState.courseTitle
-                + (StudyState.chapterTitle.isEmpty() ? "" : " · " + StudyState.chapterTitle));
+        if (!isSoftReload) {
+            StudyState.log("开始后台学习：" + StudyState.courseTitle
+                    + (StudyState.chapterTitle.isEmpty() ? "" : " · " + StudyState.chapterTitle));
+        }
     }
 
     // ---------------------------------------------------------------- 通知
@@ -455,11 +1530,56 @@ public class StudyWebService extends Service {
         ch.enableLights(false);
         ch.enableVibration(false);
         nm.createNotificationChannel(ch);
+
+        NotificationChannel alertCh = new NotificationChannel(ALERT_CHANNEL_ID,
+                "刷课异常与完成提醒", NotificationManager.IMPORTANCE_HIGH);
+        alertCh.setDescription("登录失效、安全验证、卡死、定时结束与刷课完成提醒");
+        alertCh.setShowBadge(true);
+        alertCh.enableLights(true);
+        alertCh.enableVibration(true);
+        nm.createNotificationChannel(alertCh);
+    }
+
+    private void postAlertNotification(String title, String body, boolean openLogin, boolean captchaFlag) {
+        String safeTitle = title == null ? "" : title;
+        String safeBody = body == null ? "" : body;
+        String sig = safeTitle + "|" + safeBody + "|" + openLogin + "|" + captchaFlag;
+        long now = SystemClock.elapsedRealtime();
+        synchronized (alertLock) {
+            if (sig.equals(lastAlertSignature) && now - lastAlertAt < ALERT_COOLDOWN_MS) {
+                return;
+            }
+            lastAlertSignature = sig;
+            lastAlertAt = now;
+        }
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        try {
+            Intent open = new Intent(this, MainActivity.class);
+            open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            if (openLogin) open.putExtra(EXTRA_OPEN_LOGIN, true);
+            if (captchaFlag) open.putExtra(EXTRA_CAPTCHA_ALERT, true);
+            PendingIntent pi = PendingIntent.getActivity(this, 101, open,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification n = new Notification.Builder(this, ALERT_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_stat_whale)
+                    .setContentTitle(safeTitle)
+                    .setContentText(safeBody)
+                    .setStyle(new Notification.BigTextStyle().bigText(safeBody))
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .setCategory(Notification.CATEGORY_STATUS)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC)
+                    .build();
+            nm.notify(ALERT_NOTIFICATION_ID, n);
+        } catch (Throwable ignored) {}
     }
 
     private Notification buildNotification() {
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        if (StudyState.needLogin) open.putExtra(EXTRA_OPEN_LOGIN, true);
+        if (StudyState.captchaAlert) open.putExtra(EXTRA_CAPTCHA_ALERT, true);
         PendingIntent contentPi = PendingIntent.getActivity(this, 1, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Intent stop = new Intent(this, StudyWebService.class);
@@ -467,7 +1587,18 @@ public class StudyWebService extends Service {
         PendingIntent stopPi = PendingIntent.getService(this, 2, stop,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-        String title = StudyState.needLogin ? "学习通登录已失效" : "小鲸鱼后台刷课中";
+        String title;
+        if (StudyState.needLogin) {
+            title = "学习通登录已失效";
+        } else if (StudyState.captchaAlert) {
+            title = "检测到安全验证（已暂停）";
+        } else if (!StudyState.guardPauseReason.isEmpty()) {
+            title = "后台刷课已暂停";
+        } else if (!StudyState.queueProgress.isEmpty()) {
+            title = "小鲸鱼后台刷课中 · " + StudyState.queueProgress;
+        } else {
+            title = "小鲸鱼后台刷课中";
+        }
         String text = StudyState.notificationText();
         String big = StudyState.summaryFull() + "\n\n已运行 "
                 + ((SystemClock.elapsedRealtime() - startedAt) / 60000L) + " 分钟";
@@ -541,13 +1672,34 @@ public class StudyWebService extends Service {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         if (blocked) {
             StudyState.serviceRunning = false;
             INSTANCE = null;
             super.onDestroy();
             return;
         }
+        planGeneration.incrementAndGet();
+        cancelPendingUnlockRefresh();
+        if (planExecutor != null) {
+            try { planExecutor.shutdownNow(); } catch (Throwable ignored) {}
+            planExecutor = null;
+        }
+        if (storageExecutor != null) {
+            try { storageExecutor.shutdown(); } catch (Throwable ignored) {}
+            storageExecutor = null;
+        }
         StudyState.serviceRunning = false;
+        StudyState.guardPauseReason = "";
+        StudyState.timerRemainingSec = -1L;
+        StudyState.queueProgress = "";
+        StudyState.currentCourseKey = "";
+        StudyState.currentChapterId = "";
+        StudyState.lastQuizActivityAt = 0L;
+        if (stoppedByUser) {
+            StudyState.captchaAlert = false;
+            StudyState.captchaDetail = "";
+        }
         INSTANCE = null;
         bridgeToken = "";
         activeEpoch = -1L;
@@ -569,7 +1721,8 @@ public class StudyWebService extends Service {
         }
         if (stoppedByUser || StudyState.needLogin) {
             Prefs.sp(this).edit().remove(Prefs.K_STUDY_URL)
-                    .remove(Prefs.K_STUDY_COURSE).remove(Prefs.K_STUDY_CHAPTER).apply();
+                    .remove(Prefs.K_STUDY_COURSE).remove(Prefs.K_STUDY_CHAPTER)
+                    .remove(K_STUDY_PLAN_MODE).apply();
         }
         super.onDestroy();
     }
@@ -584,6 +1737,180 @@ public class StudyWebService extends Service {
     }
 
     // ---------------------------------------------------------------- JS 桥
+
+    private static final class XhrOutcome {
+        boolean gotResponse = false;
+        int code = 0;
+        String text = "";
+        String err = "";
+        String errTag = "网络异常";
+    }
+
+    private synchronized QuizCacheStore getQuizCacheStore() {
+        if (quizCacheStore == null) {
+            quizCacheStore = QuizCacheStore.shared(this);
+        }
+        return quizCacheStore;
+    }
+
+    private synchronized ReviewQueueStore getReviewQueueStore() {
+        if (reviewQueueStore == null) {
+            reviewQueueStore = ReviewQueueStore.shared(this);
+        }
+        return reviewQueueStore;
+    }
+
+    private void postQuizCacheDone(final long reqEpoch, final String id, final String hitJson) {
+        final String safeJson = hitJson == null ? "" : hitJson;
+        final Handler mh = mainHandler;
+        if (mh == null || destroyed) return;
+        mh.post(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null || destroyed || reqEpoch != activeEpoch || !xhrSession.isCurrent(reqEpoch)) {
+                    return;
+                }
+                try {
+                    String js = "window.__quizCacheDone(" + reqEpoch + "," + JSONObject.quote(id)
+                            + "," + JSONObject.quote(safeJson) + ");";
+                    webView.evaluateJavascript(js, null);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private static List<String> toStringList(List<Object> raw) {
+        List<String> out = new ArrayList<String>();
+        if (raw == null) return out;
+        for (Object o : raw) {
+            if (o instanceof String) {
+                out.add((String) o);
+            } else if (o instanceof Number || o instanceof Boolean) {
+                out.add(String.valueOf(o));
+            }
+        }
+        return out;
+    }
+
+    private void postGmXhrDone(final long reqEpoch, final String id, final boolean ok,
+                               final int code, final String text, final String err) {
+        final String ftext = text == null ? "" : (text.length() > 3000000 ? text.substring(0, 3000000) : text);
+        final String ferr = err == null ? "" : err;
+        final Handler mh = mainHandler;
+        if (mh == null || destroyed) return;
+        mh.post(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null || destroyed || !xhrSession.isCurrent(reqEpoch)) return;
+                try {
+                    String js = "window.__gmXhrDone(" + reqEpoch + "," + JSONObject.quote(id)
+                            + "," + ok + "," + code
+                            + "," + JSONObject.quote(ftext)
+                            + "," + JSONObject.quote(ferr) + ");";
+                    webView.evaluateJavascript(js, null);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private static Map<String, String> parseSafeHeaders(String headersJson) {
+        Map<String, String> out = new LinkedHashMap<String, String>();
+        try {
+            JSONObject h = new JSONObject(headersJson == null || headersJson.isEmpty() ? "{}" : headersJson);
+            Iterator<String> it = h.keys();
+            int count = 0;
+            while (it.hasNext()) {
+                String k = it.next();
+                if (++count > 24) break;
+                if (k == null || !k.matches("[A-Za-z0-9-]{1,40}")) continue;
+                String lower = k.toLowerCase(Locale.ROOT);
+                if (lower.equals("cookie") || lower.equals("host") || lower.equals("connection")
+                        || lower.equals("content-length") || lower.equals("transfer-encoding")
+                        || lower.equals("upgrade") || lower.equals("proxy-authorization")
+                        || lower.equals("proxy-connection") || lower.equals("te")
+                        || lower.equals("trailer")) continue;
+                String v = h.optString(k);
+                if (v == null || v.length() > 4096) continue;
+                out.put(k, v);
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private static XhrOutcome executeSingleXhr(GmXhrSession.CallHandle handle, String method,
+                                               String targetUrl, String body,
+                                               Map<String, String> safeHeaders, int timeout,
+                                               boolean aiTarget, String aiKey, boolean forceAuthOverride) {
+        XhrOutcome out = new XhrOutcome();
+        HttpURLConnection conn = null;
+        try {
+            if (handle.isCancelled()) return out;
+            if (!NetGuard.isAllowedBridgeUrl(targetUrl)) {
+                throw new IllegalArgumentException("blocked url (https public hosts only)");
+            }
+            String m = method == null ? "GET" : method.toUpperCase(Locale.ROOT);
+            if (!("GET".equals(m) || "POST".equals(m) || "HEAD".equals(m))) {
+                throw new IllegalArgumentException("method not allowed");
+            }
+            URL u = new URL(targetUrl);
+            conn = (HttpURLConnection) u.openConnection();
+            if (!handle.bindConnection(conn)) return out;
+            // 不自动跟随重定向：避免跳到非 https/内网地址，也避免把 Authorization 带到别的主机
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(Math.min(Math.max(timeout, 3000), 15000));
+            conn.setReadTimeout(Math.min(Math.max(timeout, 5000), 30000));
+            conn.setRequestMethod(m);
+            conn.setRequestProperty("User-Agent", DESKTOP_UA);
+
+            for (Map.Entry<String, String> entry : safeHeaders.entrySet()) {
+                String k = entry.getKey();
+                String v = entry.getValue();
+                String lower = k.toLowerCase(Locale.ROOT);
+                if ("authorization".equals(lower)) {
+                    if (forceAuthOverride) {
+                        continue;
+                    }
+                    if (aiTarget && v.equals("Bearer " + Prefs.AI_KEY_PLACEHOLDER)) {
+                        if (aiKey == null || aiKey.isEmpty()) continue;
+                        v = "Bearer " + aiKey;
+                    }
+                }
+                conn.setRequestProperty(k, v);
+            }
+            if (forceAuthOverride && aiKey != null && !aiKey.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + aiKey);
+            }
+
+            if (handle.isCancelled()) return out;
+            if (body != null && !body.isEmpty() && !"GET".equals(m) && !"HEAD".equals(m)) {
+                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > 2 * 1024 * 1024) {
+                    throw new IllegalArgumentException("request body too large");
+                }
+                conn.setDoOutput(true);
+                OutputStream os = conn.getOutputStream();
+                os.write(bytes);
+                os.flush();
+                os.close();
+            }
+            if (handle.isCancelled()) return out;
+            out.code = conn.getResponseCode();
+            InputStream is = out.code >= 200 && out.code < 400
+                    ? conn.getInputStream() : conn.getErrorStream();
+            out.text = readAll(is);
+            out.gotResponse = true;
+        } catch (Throwable t) {
+            if (handle.isCancelled()) return out;
+            out.errTag = t.getClass().getSimpleName();
+            out.err = out.errTag + ": " + t.getMessage();
+        } finally {
+            handle.clearAbortAction();
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
+        }
+        return out;
+    }
 
     private class StudyBridge {
         private boolean ok(String token) {
@@ -620,109 +1947,198 @@ public class StudyWebService extends Service {
         }
 
         @JavascriptInterface
+        public void chapterFinishedRaw(String token, String chapterId, String reason) {
+            if (!ok(token)) return;
+            final long ep = activeEpoch;
+            final String cid = chapterId == null ? "" : chapterId.trim();
+            final String rsn = reason == null ? "" : reason.trim();
+            postToMain(new Runnable() {
+                @Override
+                public void run() {
+                    handleChapterFinished(ep, cid, rsn);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void captchaDetectedRaw(String token, String detail) {
+            if (!ok(token)) return;
+            final long ep = activeEpoch;
+            final String det = detail == null ? "" : detail.trim();
+            postToMain(new Runnable() {
+                @Override
+                public void run() {
+                    handleCaptchaDetected(ep, det);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void quizActivityRaw(String token) {
+            if (!ok(token)) return;
+            StudyState.lastQuizActivityAt = System.currentTimeMillis();
+        }
+
+        @JavascriptInterface
+        public void quizCacheLookupRaw(final String token, final long reqEpoch, final String id, final String fp) {
+            if (!ok(token) || reqEpoch <= 0L || reqEpoch != activeEpoch || !xhrSession.isCurrent(reqEpoch)) {
+                return;
+            }
+            if (id == null || id.isEmpty()) return;
+            final String safeFp = fp == null ? "" : fp.trim();
+            if (safeFp.isEmpty()) {
+                postQuizCacheDone(reqEpoch, id, "");
+                return;
+            }
+            final ExecutorService exec = storageExecutor;
+            if (exec == null || exec.isShutdown()) {
+                postQuizCacheDone(reqEpoch, id, "");
+                return;
+            }
+            try {
+                exec.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (destroyed || reqEpoch != activeEpoch || !xhrSession.isCurrent(reqEpoch)) return;
+                        String hitJson = "";
+                        try {
+                            QuizCacheStore.Entry hit = getQuizCacheStore().lookup(safeFp);
+                            if (hit != null) {
+                                hitJson = hit.toJson();
+                            }
+                        } catch (Throwable ignored) {}
+                        postQuizCacheDone(reqEpoch, id, hitJson);
+                    }
+                });
+            } catch (Throwable ignored) {
+                postQuizCacheDone(reqEpoch, id, "");
+            }
+        }
+
+        @JavascriptInterface
+        public void quizCachePutRaw(final String token, final String entryJson) {
+            if (!ok(token) || entryJson == null || entryJson.trim().isEmpty()) return;
+            final ExecutorService exec = storageExecutor;
+            if (exec == null || exec.isShutdown()) return;
+            try {
+                exec.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (destroyed) return;
+                        try {
+                            Map<String, Object> m = MiniJson.parseObject(entryJson);
+                            QuizCacheStore.Entry entry = new QuizCacheStore.Entry();
+                            entry.fp = MiniJson.asString(m, "fp", "");
+                            entry.type = MiniJson.asString(m, "type", "");
+                            entry.stem = MiniJson.asString(m, "stem", "");
+                            entry.options = toStringList(MiniJson.asList(m, "options"));
+                            entry.answer = toStringList(MiniJson.asList(m, "answer"));
+                            entry.confidence = MiniJson.asDouble(m, "confidence", 0.0);
+                            entry.updatedAt = MiniJson.asLong(m, "updatedAt", 0L);
+                            entry.lastUsedAt = MiniJson.asLong(m, "lastUsedAt", 0L);
+                            getQuizCacheStore().putNormalized(entry);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface
+        public void recordReviewRaw(final String token, final String itemJson) {
+            if (!ok(token) || itemJson == null || itemJson.trim().isEmpty()) return;
+            final String fallbackCourse = StudyState.courseTitle == null ? "" : StudyState.courseTitle;
+            final String fallbackChapter = StudyState.chapterTitle == null ? "" : StudyState.chapterTitle;
+            final ExecutorService exec = storageExecutor;
+            if (exec == null || exec.isShutdown()) return;
+            try {
+                exec.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (destroyed) return;
+                        try {
+                            Map<String, Object> m = MiniJson.parseObject(itemJson);
+                            ReviewQueueStore.ReviewItem item = new ReviewQueueStore.ReviewItem();
+                            item.id = MiniJson.asString(m, "id", "");
+                            item.fp = MiniJson.asString(m, "fp", "");
+                            String ct = MiniJson.asString(m, "courseTitle", "").trim();
+                            item.courseTitle = ct.isEmpty() ? fallbackCourse : ct;
+                            String ch = MiniJson.asString(m, "chapterTitle", "").trim();
+                            item.chapterTitle = ch.isEmpty() ? fallbackChapter : ch;
+                            item.type = MiniJson.asString(m, "type", "");
+                            item.stem = MiniJson.asString(m, "stem", "");
+                            item.options = toStringList(MiniJson.asList(m, "options"));
+                            item.aiAnswer = MiniJson.asString(m, "aiAnswer", "");
+                            item.confidence = MiniJson.asDouble(m, "confidence", 0.0);
+                            item.reason = MiniJson.asString(m, "reason", "");
+                            item.createdAt = MiniJson.asLong(m, "createdAt", 0L);
+                            getReviewQueueStore().addOrUpdate(item);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface
         public void gmXhrRaw(final String token, final long reqEpoch, final String id, final String method,
                              final String url, final String data, final String headersJson, final int timeout) {
             if (!ok(token) || reqEpoch <= 0L || reqEpoch != activeEpoch || !xhrSession.isCurrent(reqEpoch)) return;
+            if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                postGmXhrDone(reqEpoch, id, false, 0, "", "paused_no_wifi");
+                return;
+            }
             final Context ctx = StudyWebService.this;
             xhrSession.submit(reqEpoch, id, new GmXhrSession.RequestRunner() {
                 @Override
                 public void run(GmXhrSession.CallHandle handle) {
-                    HttpURLConnection conn = null;
-                    int code = 0;
-                    String text = "";
-                    String err = "";
-                    boolean gotResponse = false;
-                    try {
-                        if (handle.isCancelled()) return;
-                        if (!NetGuard.isAllowedBridgeUrl(url)) {
-                            throw new IllegalArgumentException("blocked url (https public hosts only)");
-                        }
-                        String m = method == null ? "GET" : method.toUpperCase(java.util.Locale.ROOT);
-                        if (!("GET".equals(m) || "POST".equals(m) || "HEAD".equals(m))) {
-                            throw new IllegalArgumentException("method not allowed");
-                        }
-                        URL u = new URL(url);
-                        conn = (HttpURLConnection) u.openConnection();
-                        if (!handle.bindConnection(conn)) return;
-                        // 不自动跟随重定向：避免跳到非 https/内网地址，也避免把 Authorization 带到别的主机
-                        conn.setInstanceFollowRedirects(false);
-                        conn.setConnectTimeout(Math.min(Math.max(timeout, 3000), 15000));
-                        conn.setReadTimeout(Math.min(Math.max(timeout, 5000), 30000));
-                        conn.setRequestMethod(m);
-                        conn.setRequestProperty("User-Agent", DESKTOP_UA);
-                        // 只有请求目标是用户配置的 AI 接口地址时，才把占位符换成本机解密出的真实 Key
-                        boolean aiTarget = false;
-                        try { aiTarget = NetGuard.isSameAiOrigin(url, Prefs.apiBase(ctx)); } catch (Throwable ignored) {}
-                        String realKey = null;
-                        try {
-                            JSONObject h = new JSONObject(headersJson == null || headersJson.isEmpty() ? "{}" : headersJson);
-                            Iterator<String> it = h.keys();
-                            int count = 0;
-                            while (it.hasNext()) {
-                                String k = it.next();
-                                if (++count > 24) break;
-                                if (k == null || !k.matches("[A-Za-z0-9-]{1,40}")) continue;
-                                String lower = k.toLowerCase(java.util.Locale.ROOT);
-                                if (lower.equals("cookie") || lower.equals("host") || lower.equals("connection")
-                                        || lower.equals("content-length") || lower.equals("transfer-encoding")
-                                        || lower.equals("upgrade") || lower.equals("proxy-authorization")
-                                        || lower.equals("proxy-connection") || lower.equals("te")
-                                        || lower.equals("trailer")) continue;
-                                String v = h.optString(k);
-                                if (v == null || v.length() > 4096) continue;
-                                if ("authorization".equals(lower) && aiTarget
-                                        && v.equals("Bearer " + Prefs.AI_KEY_PLACEHOLDER)) {
-                                    if (realKey == null) realKey = Prefs.apiKey(ctx);
-                                    if (realKey == null || realKey.isEmpty()) continue;
-                                    v = "Bearer " + realKey;
-                                }
-                                conn.setRequestProperty(k, v);
+                    if (handle.isCancelled() || !xhrSession.isCurrent(reqEpoch)) return;
+                    if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                        postGmXhrDone(reqEpoch, id, false, 0, "", "paused_no_wifi");
+                        return;
+                    }
+                    Map<String, String> safeHeaders = parseSafeHeaders(headersJson);
+                    boolean aiTarget = false;
+                    try { aiTarget = NetGuard.isSameAiOrigin(url, Prefs.apiBase(ctx)); } catch (Throwable ignored) {}
+                    String primaryKey = aiTarget ? Prefs.apiKey(ctx) : null;
+                    String attemptedBackupKey = null;
+
+                    XhrOutcome outcome = executeSingleXhr(
+                            handle, method, url, data, safeHeaders, timeout, aiTarget, primaryKey, false);
+                    if (handle.isCancelled() || !xhrSession.isCurrent(reqEpoch)) return;
+
+                    if (aiTarget
+                            && !GuardPolicy.shouldBlockNetwork(currentGuardDecision)
+                            && AiRouter.shouldFallback(outcome.code, !outcome.gotResponse, Prefs.hasValidBackupAi(ctx))) {
+                        String backupUrl = Prefs.apiBackupUrl(ctx);
+                        String backupModel = Prefs.apiBackupModel(ctx);
+                        String backupKey = Prefs.apiBackupKey(ctx);
+                        if (!backupUrl.isEmpty() && !backupKey.isEmpty()
+                                && NetGuard.isAllowedBridgeUrl(backupUrl)) {
+                            attemptedBackupKey = backupKey;
+                            String reason = outcome.gotResponse ? ("HTTP " + outcome.code) : outcome.errTag;
+                            StudyState.log("主 AI 源异常(" + reason + ")，已自动切换备用源：" + backupModel);
+                            String backupBody = AiRouter.rewriteRequestBody(data, backupUrl, backupModel);
+                            if (!handle.isCancelled() && !GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                                outcome = executeSingleXhr(
+                                        handle, method, backupUrl, backupBody, safeHeaders,
+                                        timeout, true, backupKey, true);
                             }
-                        } catch (Throwable ignored) {}
-                        if (handle.isCancelled()) return;
-                        if (data != null && !data.isEmpty() && !"GET".equals(m) && !"HEAD".equals(m)) {
-                            byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
-                            if (bytes.length > 2 * 1024 * 1024) throw new IllegalArgumentException("request body too large");
-                            conn.setDoOutput(true);
-                            OutputStream os = conn.getOutputStream();
-                            os.write(bytes);
-                            os.flush();
-                            os.close();
-                        }
-                        if (handle.isCancelled()) return;
-                        code = conn.getResponseCode();
-                        InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
-                        text = readAll(is);
-                        gotResponse = true;
-                    } catch (Throwable t) {
-                        if (handle.isCancelled()) return;
-                        err = t.getClass().getSimpleName() + ": " + t.getMessage();
-                    } finally {
-                        handle.clearAbortAction();
-                        if (conn != null) {
-                            try { conn.disconnect(); } catch (Throwable ignored) {}
+                        } else {
+                            StudyState.log("备用 AI 源地址未通过安全校验或密钥为空，放弃切换");
                         }
                     }
+
                     if (handle.isCancelled() || !xhrSession.isCurrent(reqEpoch)) return;
-                    final boolean ok = gotResponse;
-                    final int fcode = code;
-                    final String ftext = text.length() > 3000000 ? text.substring(0, 3000000) : text;
-                    final String ferr = err;
-                    final Handler mh = mainHandler;
-                    if (mh == null) return;
-                    mh.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (webView == null || !xhrSession.isCurrent(reqEpoch)) return;
-                            try {
-                                String js = "window.__gmXhrDone(" + reqEpoch + "," + JSONObject.quote(id)
-                                        + "," + ok + "," + fcode
-                                        + "," + JSONObject.quote(ftext == null ? "" : ftext)
-                                        + "," + JSONObject.quote(ferr == null ? "" : ferr) + ");";
-                                webView.evaluateJavascript(js, null);
-                            } catch (Throwable ignored) {}
+                    String outText = outcome.text;
+                    String outErr = outcome.err;
+                    if (aiTarget && (!outcome.gotResponse || outcome.code < 200 || outcome.code >= 300)) {
+                        outText = AiProbe.redactSecret(outText, primaryKey);
+                        outErr = AiProbe.redactSecret(outErr, primaryKey);
+                        if (attemptedBackupKey != null && !attemptedBackupKey.isEmpty()) {
+                            outText = AiProbe.redactSecret(outText, attemptedBackupKey);
+                            outErr = AiProbe.redactSecret(outErr, attemptedBackupKey);
                         }
-                    });
+                    }
+                    postGmXhrDone(reqEpoch, id, outcome.gotResponse, outcome.code, outText, outErr);
                 }
             }, null);
         }

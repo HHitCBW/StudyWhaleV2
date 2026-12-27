@@ -371,13 +371,17 @@ async function run() {
     innerWin.btnBlueSubmit = () => { hookSubmits++; };
 
     await api.workTask(createWorkIframeChain(win, innerWin));
-    check('workTask(multiple UE instances): q1 and q2 written to their own UEditor without overwrite',
+    const audit = api.getSubmitPolicyAudit();
+    check('workTask(multiple UE instances): q1 and q2 written to their own UEditor without overwrite and subjective never auto-submits',
       q1.slots[0].getContent() === '第一道题完整答案'
       && q2.slots[0].getContent() === '第二道题完整答案'
       && q1.slots[0].setCalls.length === 1
       && q2.slots[0].setCalls.length === 1
-      && hookSubmits === 1,
-      `q1=${q1.slots[0].getContent()} q2=${q2.slots[0].getContent()}`);
+      && audit.length === 1
+      && audit[0].allowSubmit === false
+      && audit[0].reason === 'contains_subjective'
+      && hookSubmits === 0,
+      `q1=${q1.slots[0].getContent()} q2=${q2.slots[0].getContent()} audit=${JSON.stringify(audit)} submits=${hookSubmits}`);
   }
 
   // =========================================================================

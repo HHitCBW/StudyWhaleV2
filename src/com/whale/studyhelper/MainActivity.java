@@ -50,24 +50,38 @@ import android.widget.Toast;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 
 /**
  * 精简宿主 Activity：
  * - 负责应用生命周期、完整性校验、免责声明与现代 WebUI 外壳（ModernUiShell）承载；
- * - 维护独立扫码登录浮层（loginWebView）与学习通会话/课程/章节/enc 调度；
- * - 状态序列化与前端动作分发委托给 ModernUiBridge，领域模型与 URL 构造委托给 ChaoxingModels。
+ * - 维护独立扫码登录浮层（loginWebView）、两级课程/章节学习计划、本地题库 SAF 导入导出与异步探测调度；
+ * - 状态序列化与前端动作分发委托给 ModernUiBridge，领域模型与原生章节拉取委托给 ChaoxingModels。
  */
 public class MainActivity extends Activity implements ModernUiBridge.Host {
     private static final String LOGIN_URL =
             "https://passport2.chaoxing.com/login?fid=&refer=https%3A%2F%2Fi.chaoxing.com";
     private static final String COURSE_BASE_URL =
             "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction?moocDomain=https://mooc1-1.chaoxing.com/mooc-ans";
+    private static final String STUDENTCOURSE_COOKIE_URL =
+            "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse";
     private static final String ISSUES_URL = "https://github.com/HHitCBW/StudyWhaleV2/issues";
+    private static final int REQ_EXPORT_QUIZ_CACHE = 301;
+    private static final int REQ_IMPORT_QUIZ_CACHE = 302;
 
     private int BG, SURFACE, STROKE, NAVY, INK, BLUE, ON_PRIMARY;
     private int SOFT_BG, SOFT_STROKE, SOFT_TEXT, INPUT_BG, INPUT_STROKE, RIPPLE;
@@ -78,6 +92,19 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
     private DeviceProfile deviceProfile;
     private Dialog disclaimerDialog;
     private boolean blocked = false;
+    private volatile boolean destroyed = false;
+
+    private ExecutorService bgExecutor;
+    private volatile QuizCacheStore quizCacheStore;
+    private volatile ReviewQueueStore reviewQueueStore;
+    private String quizCacheQuery = "";
+
+    // 1Hz 主线程快照缓存：基于共享单例版本号实现 O(1) 复用，避免每秒全量排序
+    private long cachedReviewVersion = -1L;
+    private List<ReviewQueueStore.ReviewItem> cachedReviewItems = Collections.emptyList();
+    private long cachedQuizVersion = -1L;
+    private String cachedQuizQuery = null;
+    private List<QuizCacheStore.Entry> cachedQuizEntries = Collections.emptyList();
 
     private ModernUiShell modernShell;
     private LinearLayout loginOverlay;
@@ -86,25 +113,20 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
 
     private final List<ChaoxingModels.Course> courses = new ArrayList<ChaoxingModels.Course>();
     private ChaoxingModels.Course selectedCourse = null;
-    private List<ChaoxingModels.Chapter> chapters = new ArrayList<ChaoxingModels.Chapter>();
-    private ChaoxingModels.Chapter startChapter = null;
-    private ChaoxingModels.Course pendingChapterCourse = null;
+
+    // v3 两级课程/章节学习计划与章节展开缓存
+    private StudyPlanManager studyPlan = new StudyPlanManager();
+    private String lastSyncedPlanJson = "";
+    private final Map<String, List<ChaoxingModels.Chapter>> chapterCache =
+            new LinkedHashMap<String, List<ChaoxingModels.Chapter>>();
+    private final Set<String> expandedCourseKeys = new LinkedHashSet<String>();
+    private final Set<String> loadingCourseKeys = new LinkedHashSet<String>();
 
     private boolean loggedIn = false;
     private boolean fetchingCourses = false;
-    private boolean startGateEnabled = false;
-    private boolean awaitingEntryForEnc = false;
-    private boolean autoStartAfterEnc = false;
-
-    private String chapterRequestCourseKey = "";
-    private String chapterEntryHref = "";
-    private String chapterEnc = "";
-    private String chapterEncFor = "";
-    private String encReqToken = "";
-    private String entryEncCourseKey = "";
+    private long accountEpoch = 0L;
     private String chapterSummaryText = "";
-    private String chapterHintText = "选择课程后，这里会显示章节数与起始章节。";
-    private int encSeq = 0;
+    private String chapterHintText = "勾选课程直接加入队列，或点「展开」挑选具体章节。";
 
     // ---------------------------------------------------------------- 生命周期
 
@@ -117,6 +139,18 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             finish();
             return;
         }
+        destroyed = false;
+        bgExecutor = Executors.newFixedThreadPool(2, new ThreadFactory() {
+            private int seq = 0;
+            @Override public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "whale-ui-bg-" + (++seq));
+                t.setDaemon(true);
+                return t;
+            }
+        });
+        studyPlan = Prefs.studyPlan(this);
+        lastSyncedPlanJson = Prefs.studyPlanJson(this);
+
         uiTick = new Runnable() {
             @Override public void run() {
                 refreshUi();
@@ -130,6 +164,7 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         StudyState.log("机型自适应：" + deviceProfile.describe);
         Prefs.clearManagedCache(this);
         buildHostUi();
+        warmupSharedStoresAsync();
 
         try {
             FishLog fl = Prefs.fishLog(this);
@@ -142,6 +177,34 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1001);
         }
         startLoginFlow();
+        handleIncomingIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (blocked) return;
+        handleIncomingIntent(intent);
+    }
+
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) return;
+        boolean openLogin = intent.getBooleanExtra(StudyWebService.EXTRA_OPEN_LOGIN, false);
+        boolean captchaAlert = intent.getBooleanExtra(StudyWebService.EXTRA_CAPTCHA_ALERT, false);
+        if (openLogin) {
+            intent.removeExtra(StudyWebService.EXTRA_OPEN_LOGIN);
+            StudyState.needLogin = false;
+            openLoginOverlay(true);
+        }
+        if (captchaAlert) {
+            intent.removeExtra(StudyWebService.EXTRA_CAPTCHA_ALERT);
+            StudyState.captchaAlert = true;
+            syncModernShell();
+            if (modernShell != null) {
+                modernShell.evalJs("window.__whaleFocusCaptcha && window.__whaleFocusCaptcha();");
+            }
+        }
     }
 
     @Override
@@ -179,8 +242,12 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
 
     @Override
     protected void onDestroy() {
+        destroyed = true;
         if (blocked) { super.onDestroy(); return; }
         ui.removeCallbacksAndMessages(null);
+        if (bgExecutor != null) {
+            try { bgExecutor.shutdownNow(); } catch (Throwable ignored) {}
+        }
         if (modernShell != null) modernShell.destroy();
         if (loginWebView != null) {
             try {
@@ -189,6 +256,59 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             } catch (Throwable ignored) {}
         }
         super.onDestroy();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (blocked || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        if (requestCode == REQ_EXPORT_QUIZ_CACHE) {
+            handleExportQuizCacheResult(uri);
+        } else if (requestCode == REQ_IMPORT_QUIZ_CACHE) {
+            handleImportQuizCacheResult(uri);
+        }
+    }
+
+    // ---------------------------------------------------------------- 进程内共享题库与待复核单例预热
+
+    private void warmupSharedStoresAsync() {
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        try {
+            bgExecutor.execute(new Runnable() {
+                @Override public void run() {
+                    try {
+                        quizCacheStore = QuizCacheStore.shared(MainActivity.this);
+                        reviewQueueStore = ReviewQueueStore.shared(MainActivity.this);
+                    } catch (Throwable ignored) {}
+                    if (!destroyed) {
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (!destroyed) syncModernShell();
+                            }
+                        });
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private QuizCacheStore ensureQuizStore() {
+        QuizCacheStore s = quizCacheStore;
+        if (s == null) {
+            s = QuizCacheStore.shared(this);
+            quizCacheStore = s;
+        }
+        return s;
+    }
+
+    private ReviewQueueStore ensureReviewStore() {
+        ReviewQueueStore s = reviewQueueStore;
+        if (s == null) {
+            s = ReviewQueueStore.shared(this);
+            reviewQueueStore = s;
+        }
+        return s;
     }
 
     // ---------------------------------------------------------------- 主题与宿主布局
@@ -276,11 +396,13 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         syncModernShell();
     }
 
-    private void openLoginOverlay() {
+    private void openLoginOverlay(boolean forceReload) {
         if (loginOverlay == null || loginWebView == null) return;
         loginOverlay.setBackgroundColor(BG);
         loginOverlay.setVisibility(View.VISIBLE);
-        if (!loggedIn) loadLoginPage();
+        if (forceReload || !loggedIn) {
+            loadLoginPage();
+        }
     }
 
     private void closeLoginOverlay() {
@@ -295,11 +417,17 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             StudyState.needLogin = false;
             loadLoginPage();
         }
+        // 同步后台服务推进的学习计划游标
+        String latestPlanJson = Prefs.studyPlanJson(this);
+        if (!latestPlanJson.equals(lastSyncedPlanJson)) {
+            studyPlan = StudyPlanManager.fromJson(latestPlanJson);
+            lastSyncedPlanJson = latestPlanJson;
+        }
         syncModernShell();
     }
 
     private void syncModernShell() {
-        if (modernShell == null) return;
+        if (modernShell == null || destroyed) return;
         modernShell.sync(ModernUiBridge.buildStateJson(this, darkMode, this));
     }
 
@@ -312,19 +440,583 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
     @Override public String getChapterHint() { return chapterHintText; }
     @Override public String getVersionName() { return versionName(); }
 
+    @Override public StudyPlanManager getStudyPlan() { return studyPlan; }
+
+    @Override
+    public List<ChaoxingModels.Chapter> getCachedChapters(String courseKey) {
+        if (courseKey == null || courseKey.isEmpty()) return null;
+        return chapterCache.get(courseKey);
+    }
+
+    @Override
+    public boolean isCourseExpanded(String courseKey) {
+        return courseKey != null && expandedCourseKeys.contains(courseKey);
+    }
+
+    @Override
+    public boolean isCourseLoading(String courseKey) {
+        return courseKey != null && loadingCourseKeys.contains(courseKey);
+    }
+
+    private ChaoxingModels.Course findCourseByKey(String courseKey) {
+        if (courseKey == null || courseKey.isEmpty()) return null;
+        for (ChaoxingModels.Course c : courses) {
+            if (c != null && courseKey.equals(c.key())) return c;
+        }
+        return null;
+    }
+
+    private void persistPlanAndNotify() {
+        Prefs.saveStudyPlan(this, studyPlan);
+        lastSyncedPlanJson = Prefs.studyPlanJson(this);
+        if (StudyState.serviceRunning) {
+            StudyWebService.notifyPlanUpdated(this);
+        }
+        syncModernShell();
+    }
+
+    @Override
+    public void onToggleCourseSelect(String courseKey) {
+        ChaoxingModels.Course c = findCourseByKey(courseKey);
+        if (c == null) return;
+        boolean added = studyPlan.toggleCourseSelect(c);
+        if (added) {
+            selectedCourse = c;
+        } else if (selectedCourse != null && courseKey.equals(selectedCourse.key())) {
+            selectedCourse = null;
+        }
+        persistPlanAndNotify();
+    }
+
+    private String readChaoxingCookie(String primaryUrl) {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            cm.flush();
+            if (primaryUrl != null && !primaryUrl.isEmpty()) {
+                String c = cm.getCookie(primaryUrl);
+                if (c != null && !c.trim().isEmpty()) return c;
+            }
+            String[] fallbacks = {
+                    "https://mooc2-ans.chaoxing.com/",
+                    "https://mooc1.chaoxing.com/",
+                    "https://chaoxing.com/"
+            };
+            for (String u : fallbacks) {
+                String c = cm.getCookie(u);
+                if (c != null && !c.trim().isEmpty()) return c;
+            }
+            return "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    @Override
+    public void onExpandCourse(final String courseKey) {
+        if (courseKey == null || courseKey.isEmpty()) return;
+        if (expandedCourseKeys.contains(courseKey)) {
+            expandedCourseKeys.remove(courseKey);
+            syncModernShell();
+            return;
+        }
+        final ChaoxingModels.Course c = findCourseByKey(courseKey);
+        if (c == null) return;
+        expandedCourseKeys.add(courseKey);
+        if (chapterCache.containsKey(courseKey)) {
+            syncModernShell();
+            return;
+        }
+        if (!loggedIn) {
+            expandedCourseKeys.remove(courseKey);
+            toast("请先扫码登录学习通");
+            openLoginOverlay(false);
+            return;
+        }
+        if (loadingCourseKeys.contains(courseKey)) return;
+        loadingCourseKeys.add(courseKey);
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) {
+            loadingCourseKeys.remove(courseKey);
+            syncModernShell();
+            return;
+        }
+        syncModernShell();
+
+        final String cookieHeader = readChaoxingCookie(STUDENTCOURSE_COOKIE_URL);
+        final long reqEpoch = accountEpoch;
+        try {
+            bgExecutor.execute(new Runnable() {
+                @Override public void run() {
+                    ChaoxingModels.ChapterParseResult fetched;
+                    try {
+                        fetched = ChaoxingModels.fetchChaptersNative(c, cookieHeader, StudyWebService.DESKTOP_UA);
+                    } catch (Throwable t) {
+                        fetched = new ChaoxingModels.ChapterParseResult();
+                        fetched.error = t.getClass().getSimpleName();
+                    }
+                    final ChaoxingModels.ChapterParseResult res = fetched;
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            loadingCourseKeys.remove(courseKey);
+                            if (destroyed || reqEpoch != accountEpoch) return;
+                            if ("need_login".equals(res.error)) {
+                                expandedCourseKeys.remove(courseKey);
+                                loggedIn = false;
+                                StudyState.needLogin = true;
+                                StudyState.log("读取《" + c.title + "》章节时登录失效，需重新扫码");
+                                toast("学习通登录已失效，请重新扫码");
+                                openLoginOverlay(true);
+                                syncModernShell();
+                                return;
+                            }
+                            if (!res.error.isEmpty()) {
+                                StudyState.log("读取《" + c.title + "》章节失败：" + res.error);
+                                toast("读取章节失败：" + res.error);
+                                syncModernShell();
+                                return;
+                            }
+                            chapterCache.put(courseKey, res.chapters);
+                            chapterHintText = "《" + c.title + "》共 " + res.chapters.size()
+                                    + " 节，已完成 " + res.finishedCount + " 节";
+                            StudyState.log("读取《" + c.title + "》章节完成：共 " + res.chapters.size()
+                                    + " 节，已完成 " + res.finishedCount + " 节");
+                            syncModernShell();
+                        }
+                    });
+                }
+            });
+        } catch (Throwable t) {
+            loadingCourseKeys.remove(courseKey);
+            toast("读取章节失败：" + t.getClass().getSimpleName());
+            syncModernShell();
+        }
+    }
+
+    @Override
+    public void onToggleChapterSelect(String courseKey, String chapterId) {
+        ChaoxingModels.Course c = findCourseByKey(courseKey);
+        if (c == null) return;
+        List<ChaoxingModels.Chapter> cached = chapterCache.get(courseKey);
+        studyPlan.toggleChapterSelect(c, chapterId, cached);
+        persistPlanAndNotify();
+    }
+
+    @Override
+    public void onSelectAllPendingChapters(String courseKey) {
+        ChaoxingModels.Course c = findCourseByKey(courseKey);
+        if (c == null) return;
+        studyPlan.selectAllPending(c);
+        persistPlanAndNotify();
+    }
+
+    @Override
+    public void onClearCourseChapters(String courseKey) {
+        studyPlan.clearCourse(courseKey);
+        persistPlanAndNotify();
+    }
+
+    @Override
+    public void onMoveCourseOrder(String courseKey, int delta) {
+        if (studyPlan.moveOrder(courseKey, delta)) {
+            persistPlanAndNotify();
+        }
+    }
+
+    @Override
+    public void onToggleSequentialUnlock(String courseKey, boolean enabled) {
+        ChaoxingModels.Course c = findCourseByKey(courseKey);
+        if (c == null) return;
+        studyPlan.toggleSequentialUnlock(c, enabled);
+        persistPlanAndNotify();
+    }
+
+    private void deliverAiTestResult(final String slot, final AiProbe.Result res) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (destroyed || modernShell == null) return;
+                modernShell.evalJs("window.__whaleAiTestResult && window.__whaleAiTestResult("
+                        + res.toJson(slot) + ");");
+            }
+        });
+    }
+
+    @Override
+    public void onTestAi(String slot, String base, String model, String key) {
+        final String safeSlot = "backup".equals(slot) ? "backup" : "primary";
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) {
+            deliverAiTestResult(safeSlot, new AiProbe.Result(false, 0L, 0, "tls_or_network", "后台任务不可用"));
+            return;
+        }
+        final String reqBase = (base != null && !base.trim().isEmpty())
+                ? base.trim()
+                : ("backup".equals(safeSlot) ? Prefs.apiBackupBase(this) : Prefs.apiBase(this));
+        final String reqModel = (model != null && !model.trim().isEmpty())
+                ? model.trim()
+                : ("backup".equals(safeSlot) ? Prefs.apiBackupModel(this) : Prefs.apiModel(this));
+        final String reqKey = (key != null && !key.trim().isEmpty())
+                ? key.trim()
+                : ("backup".equals(safeSlot) ? Prefs.apiBackupKey(this) : Prefs.apiKey(this));
+
+        try {
+            bgExecutor.execute(new Runnable() {
+                @Override public void run() {
+                    AiProbe.Result res;
+                    try {
+                        res = AiProbe.probe(reqBase, reqModel, reqKey, StudyWebService.DESKTOP_UA);
+                    } catch (Throwable t) {
+                        res = new AiProbe.Result(false, 0L, 0, "tls_or_network",
+                                "探测异常（" + t.getClass().getSimpleName() + "）");
+                    }
+                    deliverAiTestResult(safeSlot, res);
+                }
+            });
+        } catch (Throwable t) {
+            deliverAiTestResult(safeSlot, new AiProbe.Result(false, 0L, 0, "tls_or_network",
+                    "无法启动探测任务（" + t.getClass().getSimpleName() + "）"));
+        }
+    }
+
+    private void deliverUpdateResult(final UpdateChecker.UpdateResult res) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (destroyed || modernShell == null) return;
+                modernShell.evalJs("window.__whaleUpdateResult && window.__whaleUpdateResult("
+                        + res.toJson() + ");");
+            }
+        });
+    }
+
+    @Override
+    public void onCheckUpdate() {
+        final String curVer = versionName();
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) {
+            deliverUpdateResult(new UpdateChecker.UpdateResult(
+                    false, false, curVer, "", "", "", UpdateChecker.FALLBACK_RELEASES_URL, "后台任务不可用"));
+            return;
+        }
+        try {
+            bgExecutor.execute(new Runnable() {
+                @Override public void run() {
+                    UpdateChecker.UpdateResult res;
+                    try {
+                        res = UpdateChecker.fetchLatest(curVer);
+                    } catch (Throwable t) {
+                        res = new UpdateChecker.UpdateResult(
+                                false, false, curVer, "", "", "",
+                                UpdateChecker.FALLBACK_RELEASES_URL,
+                                "检查更新异常（" + t.getClass().getSimpleName() + "）");
+                    }
+                    deliverUpdateResult(res);
+                }
+            });
+        } catch (Throwable t) {
+            deliverUpdateResult(new UpdateChecker.UpdateResult(
+                    false, false, curVer, "", "", "",
+                    UpdateChecker.FALLBACK_RELEASES_URL,
+                    "无法启动更新检查（" + t.getClass().getSimpleName() + "）"));
+        }
+    }
+
+    @Override
+    public void onOpenExternalUrl(String url) {
+        if (!UpdateChecker.isAllowedReleaseUrl(url)) {
+            toast("安全限制：仅允许打开官方发布页链接");
+            return;
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Throwable t) {
+            toast("无法打开外部浏览器，请手动访问 GitHub Releases");
+        }
+    }
+
+    @Override
+    public List<ReviewQueueStore.ReviewItem> getReviewItems() {
+        ReviewQueueStore store = reviewQueueStore;
+        if (store == null) return Collections.emptyList();
+        long ver = store.version();
+        if (ver != cachedReviewVersion) {
+            cachedReviewItems = store.listAll();
+            cachedReviewVersion = ver;
+        }
+        return cachedReviewItems;
+    }
+
+    @Override
+    public List<QuizCacheStore.Entry> getQuizCacheEntries(String query) {
+        QuizCacheStore store = quizCacheStore;
+        if (store == null) return Collections.emptyList();
+        String q = query == null ? "" : query;
+        long ver = store.version();
+        if (ver != cachedQuizVersion || !q.equals(cachedQuizQuery)) {
+            cachedQuizEntries = store.search(q, 50);
+            cachedQuizVersion = ver;
+            cachedQuizQuery = q;
+        }
+        return cachedQuizEntries;
+    }
+
+    @Override
+    public int getQuizCacheCount() {
+        QuizCacheStore store = quizCacheStore;
+        return store == null ? 0 : store.size();
+    }
+
+    @Override
+    public String getQuizCacheQuery() {
+        return quizCacheQuery;
+    }
+
+    @Override
+    public void onSearchQuizCache(String query) {
+        quizCacheQuery = query == null ? "" : query.trim();
+        syncModernShell();
+    }
+
+    @Override
+    public void onExportQuizCache() {
+        try {
+            Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("application/json");
+            i.putExtra(Intent.EXTRA_TITLE, "studywhale-quiz-cache.json");
+            startActivityForResult(i, REQ_EXPORT_QUIZ_CACHE);
+        } catch (Throwable t) {
+            toast("无法启动系统文件导出器");
+        }
+    }
+
+    @Override
+    public void onImportQuizCache() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/json", "text/plain"});
+            startActivityForResult(i, REQ_IMPORT_QUIZ_CACHE);
+        } catch (Throwable t) {
+            try {
+                Intent fallback = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                fallback.setType("application/json");
+                startActivityForResult(fallback, REQ_IMPORT_QUIZ_CACHE);
+            } catch (Throwable t2) {
+                toast("无法启动系统文件选择器");
+            }
+        }
+    }
+
+    private void handleExportQuizCacheResult(final Uri uri) {
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        try {
+            bgExecutor.execute(new Runnable() {
+                @Override public void run() {
+                    OutputStream os = null;
+                    try {
+                        QuizCacheStore store = ensureQuizStore();
+                        String json = store.exportJson();
+                        int count = store.size();
+                        os = getContentResolver().openOutputStream(uri, "wt");
+                        if (os == null) os = getContentResolver().openOutputStream(uri);
+                        if (os == null) throw new IllegalStateException("无法打开目标文件");
+                        os.write(json.getBytes(StandardCharsets.UTF_8));
+                        os.flush();
+                        postToast("本地题库已导出（共 " + count + " 条）");
+                    } catch (Throwable t) {
+                        postToast("导出失败：" + t.getClass().getSimpleName());
+                    } finally {
+                        if (os != null) try { os.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            toast("导出失败：" + t.getClass().getSimpleName());
+        }
+    }
+
+    private void handleImportQuizCacheResult(final Uri uri) {
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        try {
+            bgExecutor.execute(new Runnable() {
+                @Override public void run() {
+                    InputStream in = null;
+                    try {
+                        in = getContentResolver().openInputStream(uri);
+                        if (in == null) {
+                            postToast("导入失败：无法读取所选文件");
+                            return;
+                        }
+                        // 在进入完整内存缓冲前严格按 MAX_IMPORT_BYTES + 1 截断，防止大文件 OOM
+                        int limit = QuizCacheStore.MAX_IMPORT_BYTES + 1;
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        byte[] buf = new byte[8192];
+                        int total = 0;
+                        int n;
+                        while ((n = in.read(buf, 0, Math.min(buf.length, limit - total))) > 0) {
+                            bos.write(buf, 0, n);
+                            total += n;
+                            if (total >= limit) break;
+                        }
+                        if (total > QuizCacheStore.MAX_IMPORT_BYTES) {
+                            postToast("导入失败：文件超过 5 MB 大小上限");
+                            return;
+                        }
+                        String raw = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                        final QuizCacheStore.ImportStats st = ensureQuizStore().importJson(raw);
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (destroyed) return;
+                                if (!st.error.isEmpty()) {
+                                    toast("导入失败：" + translateImportError(st.error));
+                                } else {
+                                    toast("导入完成：新增 " + st.imported + " 条，更新 " + st.updated
+                                            + " 条，跳过 " + st.skipped + " 条");
+                                }
+                                syncModernShell();
+                            }
+                        });
+                    } catch (Throwable t) {
+                        postToast("导入失败：" + t.getClass().getSimpleName());
+                    } finally {
+                        if (in != null) try { in.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            toast("导入失败：" + t.getClass().getSimpleName());
+        }
+    }
+
+    private static String translateImportError(String code) {
+        if ("file_too_large".equals(code)) return "文件超过 5 MB 大小上限";
+        if ("invalid_json".equals(code)) return "JSON 格式无效";
+        if ("unsupported_schema_version".equals(code)) return "题库版本不兼容";
+        if ("invalid_entries".equals(code)) return "题库条目格式无效";
+        if ("empty_json".equals(code)) return "文件内容为空";
+        return code;
+    }
+
+    private void postToast(final String msg) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (!destroyed) toast(msg);
+            }
+        });
+    }
+
+    @Override
+    public void onDeleteQuizCache(final String fp) {
+        if (fp == null || fp.trim().isEmpty() || destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        try {
+            bgExecutor.execute(new Runnable() {
+                @Override public void run() {
+                    final boolean ok = ensureQuizStore().delete(fp);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (destroyed) return;
+                            if (ok) toast("已删除该条题库缓存");
+                            syncModernShell();
+                        }
+                    });
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    public void onClearQuizCache() {
+        new AlertDialog.Builder(this)
+                .setTitle("清空本地题库？")
+                .setMessage("将清空本机缓存的全部客观题答案（不可撤销，建议先导出备份）。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认清空", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+                        try {
+                            bgExecutor.execute(new Runnable() {
+                                @Override public void run() {
+                                    ensureQuizStore().clear();
+                                    ui.post(new Runnable() {
+                                        @Override public void run() {
+                                            if (destroyed) return;
+                                            toast("已清空本地题库");
+                                            syncModernShell();
+                                        }
+                                    });
+                                }
+                            });
+                        } catch (Throwable ignored) {}
+                    }
+                })
+                .show();
+    }
+
+    @Override
+    public void onResolveReview(final String id) {
+        if (id == null || id.trim().isEmpty() || destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        try {
+            bgExecutor.execute(new Runnable() {
+                @Override public void run() {
+                    final boolean ok = ensureReviewStore().resolve(id);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (destroyed) return;
+                            if (ok) toast("已标记为已处理");
+                            syncModernShell();
+                        }
+                    });
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    public void onClearReview() {
+        new AlertDialog.Builder(this)
+                .setTitle("清空待复核队列？")
+                .setMessage("将清空当前全部待复核题目记录。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认清空", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+                        try {
+                            bgExecutor.execute(new Runnable() {
+                                @Override public void run() {
+                                    ensureReviewStore().clear();
+                                    ui.post(new Runnable() {
+                                        @Override public void run() {
+                                            if (destroyed) return;
+                                            toast("已清空待复核队列");
+                                            syncModernShell();
+                                        }
+                                    });
+                                }
+                            });
+                        } catch (Throwable ignored) {}
+                    }
+                })
+                .show();
+    }
+
+    @Override
+    public void onDismissCaptchaAlert() {
+        StudyState.captchaAlert = false;
+        StudyState.captchaDetail = "";
+        syncModernShell();
+    }
+
     @Override
     public void onOpenLogin() {
-        if (loggedIn) {
+        if (loggedIn && !StudyState.captchaAlert) {
             toast("已登录学习通，如需换号请在设置里退出登录");
         } else {
-            openLoginOverlay();
+            openLoginOverlay(StudyState.captchaAlert);
         }
     }
 
     @Override
     public void onFetchCourses() {
         if (!loggedIn) {
-            openLoginOverlay();
+            openLoginOverlay(false);
             return;
         }
         ensureCourseOriginAndFetch();
@@ -335,10 +1027,10 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
     public void onSelectCourse(int idx) {
         if (idx < 0 || idx >= courses.size()) return;
         selectedCourse = courses.get(idx);
-        chapters = new ArrayList<ChaoxingModels.Chapter>();
-        startChapter = null;
-        startGateEnabled = false;
-        fetchChapters(selectedCourse);
+        if (!studyPlan.isSelected(selectedCourse.key())) {
+            studyPlan.toggleCourseSelect(selectedCourse);
+            persistPlanAndNotify();
+        }
         toast("已选：" + selectedCourse.title);
     }
 
@@ -346,14 +1038,22 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
     public void onToggleStudy() {
         if (StudyState.serviceRunning) {
             stopStudy();
-        } else if (startGateEnabled && selectedCourse != null && startChapter != null) {
-            startStudy();
-        } else if (!loggedIn) {
-            toast("请先扫码登录学习通");
-            openLoginOverlay();
-        } else {
-            toast("请先在下方选择一门课程并等待章节读取完成");
+            return;
         }
+        if (!loggedIn) {
+            toast("请先扫码登录学习通");
+            openLoginOverlay(false);
+            return;
+        }
+        if (studyPlan.isEmpty()) {
+            if (selectedCourse != null) {
+                studyPlan.toggleCourseSelect(selectedCourse);
+            } else {
+                toast("请先勾选至少一门课程");
+                return;
+            }
+        }
+        startStudyPlan();
     }
 
     @Override public void onThemeChanged() { applyTheme(); }
@@ -565,19 +1265,8 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
                     onLoggedIn();
                     return;
                 }
-                if (awaitingEntryForEnc && selectedCourse != null && selectedCourse.key().equals(entryEncCourseKey)) {
-                    awaitingEntryForEnc = false;
-                    extractEncFromPage(url);
-                    return;
-                }
-                if (url.contains("/mooc2-ans/visit/interaction")) {
-                    if (pendingChapterCourse != null) {
-                        ChaoxingModels.Course c = pendingChapterCourse;
-                        pendingChapterCourse = null;
-                        runFetchChapters(c);
-                    } else if (!fetchingCourses) {
-                        runFetchCourses();
-                    }
+                if (url.contains("/mooc2-ans/visit/interaction") && !fetchingCourses) {
+                    runFetchCourses();
                 }
             }
 
@@ -610,20 +1299,11 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         @JavascriptInterface public void onCoursesRaw(String token, final String json) {
             verifyThen(token, new Runnable() { @Override public void run() { handleCourses(json); } });
         }
-
-        @JavascriptInterface public void onChaptersRaw(String token, final String json) {
-            verifyThen(token, new Runnable() { @Override public void run() { handleChapters(json); } });
-        }
-
-        @JavascriptInterface public void onEncResultRaw(String token, final String json) {
-            verifyThen(token, new Runnable() { @Override public void run() { handleEncResult(json); } });
-        }
     }
 
     private String wrapLoginBridgeJs(String body) {
         return "(function(){var __t=" + JSONObject.quote(loginBridgeToken)
-                + ";var __wb=function(k,j){try{if(k==='onCourses')AndroidBridge.onCoursesRaw(__t,j);"
-                + "else if(k==='onChapters')AndroidBridge.onChaptersRaw(__t,j);}catch(e){}};"
+                + ";var __wb=function(k,j){try{if(k==='onCourses')AndroidBridge.onCoursesRaw(__t,j);}catch(e){}};"
                 + body + "\n})();";
     }
 
@@ -659,6 +1339,8 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         if (loggedIn) return;
         loggedIn = true;
         StudyState.needLogin = false;
+        StudyState.captchaAlert = false;
+        StudyState.captchaDetail = "";
         StudyState.lastError = "";
         try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
         StudyState.log("学习通扫码登录成功");
@@ -674,7 +1356,6 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
     private void ensureCourseOriginAndFetch() {
         String u = loginWebView.getUrl();
         if (u == null || !u.contains("mooc2-ans.chaoxing.com")) {
-            pendingChapterCourse = null;
             loadCourseBase();
         } else {
             runFetchCourses();
@@ -684,7 +1365,7 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
     private void confirmLogout() {
         new AlertDialog.Builder(this)
                 .setTitle("退出并重新登录？")
-                .setMessage("会停止后台刷课，并清除本机保存的学习通登录态。")
+                .setMessage("会停止后台刷课，清除本机学习通登录态与已选课程队列（本地题库与待复核队列将保留）。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("退出登录", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface dialog, int which) { resetLogin(); }
@@ -692,7 +1373,12 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
                 .show();
     }
 
+    /**
+     * 退出登录并彻底清理账号相关状态与课程队列，防止切换账号残留旧 courseId/clazzId/cpi；
+     * 保留本地题库（quiz_cache.json）与待复核队列（review_queue.json）。
+     */
     private void resetLogin() {
+        accountEpoch++;
         try { startService(new Intent(this, StudyWebService.class).setAction(StudyWebService.ACTION_STOP)); } catch (Throwable ignored) {}
         try {
             CookieManager cm = CookieManager.getInstance();
@@ -701,27 +1387,33 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         } catch (Throwable ignored) {}
         loggedIn = false;
         fetchingCourses = false;
-        pendingChapterCourse = null;
         selectedCourse = null;
         courses.clear();
-        chapters.clear();
-        startChapter = null;
+
+        // 清除学习计划持久化键与章节展开缓存，但不触碰 quiz_cache.json / review_queue.json
+        studyPlan.clearAll();
+        Prefs.saveStudyPlanJson(this, "");
+        lastSyncedPlanJson = "";
+        chapterCache.clear();
+        expandedCourseKeys.clear();
+        loadingCourseKeys.clear();
+
         chapterSummaryText = "";
         chapterHintText = "已退出登录，请重新扫码。";
-        awaitingEntryForEnc = false;
-        chapterEntryHref = "";
-        chapterEnc = "";
-        chapterEncFor = "";
-        encReqToken = "";
-        autoStartAfterEnc = false;
-        startGateEnabled = false;
         StudyState.needLogin = false;
         StudyState.courseTitle = "";
         StudyState.chapterTitle = "";
+        StudyState.queueProgress = "";
+        StudyState.guardPauseReason = "";
+        StudyState.timerRemainingSec = -1L;
+        StudyState.captchaAlert = false;
+        StudyState.captchaDetail = "";
+        StudyState.currentCourseKey = "";
+        StudyState.currentChapterId = "";
         loadLoginPage();
     }
 
-    // ---------------------------------------------------------------- 课程 / 章节 / enc
+    // ---------------------------------------------------------------- 课程拉取
 
     private void runFetchCourses() {
         fetchingCourses = true;
@@ -749,240 +1441,19 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         courses.clear();
         courses.addAll(res.courses);
         selectedCourse = null;
-        chapters.clear();
-        startChapter = null;
         chapterSummaryText = "";
-        chapterHintText = courses.isEmpty() ? "未读到课程，可退出重新登录后重试" : "共 " + courses.size() + " 门课程，点选要刷的那一门。";
-        startGateEnabled = false;
+        chapterHintText = courses.isEmpty()
+                ? "未读到课程，可退出重新登录后重试"
+                : "共 " + courses.size() + " 门课程，勾选整门加入队列或点「展开」细选章节。";
         StudyState.log("读取到 " + courses.size() + " 门课程");
         syncModernShell();
     }
 
-    private void fetchChapters(ChaoxingModels.Course c) {
-        if (c == null) return;
-        String u = loginWebView.getUrl();
-        if (u == null || !u.contains("mooc2-ans.chaoxing.com")) {
-            pendingChapterCourse = c;
-            chapterHintText = "正在重新连接学习通，马上读取章节…";
-            loadCourseBase();
-            return;
-        }
-        runFetchChapters(c);
-    }
-
-    private void runFetchChapters(ChaoxingModels.Course c) {
-        chapterRequestCourseKey = c.key();
-        chapterEntryHref = "";
-        chapterEnc = "";
-        chapterEncFor = "";
-        encReqToken = "";
-        autoStartAfterEnc = false;
-        chapterSummaryText = "";
-        awaitingEntryForEnc = false;
-        chapters = new ArrayList<ChaoxingModels.Chapter>();
-        startChapter = null;
-        startGateEnabled = false;
-        chapterHintText = "正在读取《" + c.title + "》的章节…";
-        syncModernShell();
-
-        String js = readAsset("fetch_chapters.js").replace("AndroidBridge.onChapters(", "__wb('onChapters',");
-        js = js.replace("__COURSEID__", ChaoxingModels.jsEscape(c.courseId))
-                .replace("__CLAZZID__", ChaoxingModels.jsEscape(c.clazzId))
-                .replace("__CPI__", ChaoxingModels.jsEscape(c.cpi));
-        loginWebView.evaluateJavascript(wrapLoginBridgeJs(js), null);
-
-        ui.postDelayed(new Runnable() {
-            @Override public void run() {
-                if (selectedCourse != null && startChapter == null && chapters.isEmpty()
-                        && chapterHintText.contains("正在读取")) {
-                    chapterHintText = "读取章节超时，请重新点选课程重试";
-                    syncModernShell();
-                }
-            }
-        }, 25000);
-    }
-
-    private void handleChapters(String json) {
-        if (selectedCourse == null || !selectedCourse.key().equals(chapterRequestCourseKey)) return;
-        ChaoxingModels.ChapterParseResult res = ChaoxingModels.parseChapters(json);
-        if (!res.error.isEmpty()) {
-            chapterHintText = "读取章节失败：" + res.error;
-            syncModernShell();
-            return;
-        }
-        chapterEntryHref = res.entryHref;
-        chapterEnc = res.enc;
-        chapterEncFor = "";
-        chapters = res.chapters;
-        startChapter = res.startChapter;
-        chapterSummaryText = "";
-
-        if (chapters.isEmpty()) {
-            chapterHintText = "没有读到章节：可能登录已失效或页面结构有变化。";
-            startGateEnabled = false;
-        } else if (startChapter != null) {
-            chapterSummaryText = "共 " + chapters.size() + " 节 · 已完成 " + res.finishedCount
-                    + " 节 · 将从《" + (startChapter.title.isEmpty() ? startChapter.id : startChapter.title) + "》开始";
-            chapterHintText = chapterSummaryText;
-            StudyState.log("读取章节完成：共 " + chapters.size() + " 节，已完成 " + res.finishedCount + " 节");
-            boolean hasEnc = !chapterEnc.isEmpty() || CardsEnc.hasEnc(chapterEntryHref) || CardsEnc.hasEnc(startChapter.href);
-            if (hasEnc) {
-                startGateEnabled = true;
-                StudyState.log("章节入口 enc：已获取");
-            } else {
-                startGateEnabled = false;
-                chapterHintText = chapterSummaryText + " · 正在获取学习凭据 enc…";
-                StudyState.log("章节入口 enc：未获取，改从 knowledge/cards 补取（章节 " + startChapter.id + "）");
-                fetchEncFromCards(selectedCourse, startChapter.id, false);
-            }
-        } else if (res.finishedCount >= chapters.size()) {
-            chapterHintText = "共 " + chapters.size() + " 节，全部已完成 ✓";
-            startGateEnabled = false;
-        } else {
-            chapterHintText = "共 " + chapters.size() + " 节，已完成 " + res.finishedCount + " 节，其余章节处于锁定状态";
-            startGateEnabled = false;
-        }
-        syncModernShell();
-    }
-
-    private void fetchEncFromCards(final ChaoxingModels.Course c, final String chapterId, final boolean autoStart) {
-        if (c == null || chapterId == null || chapterId.isEmpty()) return;
-        final String token = c.key() + "|" + chapterId + "|" + (++encSeq);
-        encReqToken = token;
-        if (autoStart) autoStartAfterEnc = true;
-        String cookie = "";
-        try {
-            CookieManager.getInstance().flush();
-            String got = CookieManager.getInstance().getCookie(CardsEnc.CARDS_ENDPOINT);
-            if (got != null) cookie = got;
-        } catch (Throwable ignored) {}
-        final String cookieHeader = cookie;
-        StudyState.log("正在获取章节 enc：GET knowledge/cards（chapterId=" + chapterId + "）");
-        new Thread(new Runnable() {
-            @Override public void run() {
-                final CardsEnc.FetchResult r = CardsEnc.fetch(c.courseId, c.clazzId, chapterId, c.cpi,
-                        cookieHeader, StudyWebService.DESKTOP_UA);
-                final String enc = r.ok ? CardsEnc.extractEnc(r.body) : "";
-                ui.post(new Runnable() {
-                    @Override public void run() {
-                        if (!token.equals(encReqToken) || selectedCourse == null
-                                || !selectedCourse.key().equals(c.key())
-                                || startChapter == null || !chapterId.equals(startChapter.id)) return;
-                        if (!enc.isEmpty()) {
-                            chapterEnc = enc;
-                            chapterEncFor = chapterId;
-                            StudyState.log("章节 enc：已获取（knowledge/cards，HTTP " + r.status + "）");
-                            if (autoStartAfterEnc) {
-                                autoStartAfterEnc = false;
-                                startStudy();
-                            } else {
-                                startGateEnabled = true;
-                                chapterHintText = chapterSummaryText;
-                                syncModernShell();
-                            }
-                            return;
-                        }
-                        StudyState.log("knowledge/cards 未取到 enc：" + r.describeFailure());
-                        boolean wasAutoStart = autoStartAfterEnc;
-                        autoStartAfterEnc = false;
-                        if (!wasAutoStart && selectedCourse.entryHref != null && !selectedCourse.entryHref.isEmpty()
-                                && NetGuard.isTrustedWebUrl(selectedCourse.entryHref)) {
-                            awaitingEntryForEnc = true;
-                            entryEncCourseKey = selectedCourse.key();
-                            startGateEnabled = false;
-                            chapterHintText = chapterSummaryText + " · 正在从课程入口页获取学习凭据…";
-                            loginWebView.loadUrl(selectedCourse.entryHref);
-                        } else {
-                            startGateEnabled = true;
-                            chapterHintText = chapterSummaryText + (wasAutoStart
-                                    ? " · 获取 enc 失败，点开始重试"
-                                    : " · 暂未取到 enc，点开始会重试");
-                        }
-                        syncModernShell();
-                    }
-                });
-            }
-        }, "whale-enc").start();
-    }
-
-    private void extractEncFromPage(final String pageUrl) {
-        final String key = selectedCourse == null ? "" : selectedCourse.key();
-        if (pageUrl != null && pageUrl.contains("enc=")) {
-            try {
-                JSONObject o = new JSONObject();
-                o.put("url", pageUrl);
-                o.put("entry", pageUrl);
-                String enc = Uri.parse(pageUrl).getQueryParameter("enc");
-                o.put("enc", enc == null ? "" : enc);
-                o.put("links", 1);
-                handleEncResult(o.toString());
-                return;
-            } catch (Throwable ignored) {}
-        }
-        ui.postDelayed(new Runnable() {
-            @Override public void run() {
-                if (selectedCourse == null || !selectedCourse.key().equals(key) || loginWebView == null) return;
-                String js = "(function(){try{var hrefs=[];document.querySelectorAll('a[href]').forEach(function(a){"
-                        + "var h=a.getAttribute('href')||'';if(!/^javascript:/i.test(h)&&/studentstudy|knowledge\\/cards/i.test(h)){"
-                        + "try{hrefs.push(new URL(h,location.href).href)}catch(e){}}});"
-                        + "var entry='';for(var i=0;i<hrefs.length;i++){if(!entry)entry=hrefs[i];if(/[?&]enc=/.test(hrefs[i])){entry=hrefs[i];break;}}"
-                        + "var enc='';var m=/[?&]enc=([^&\"'\\s<>]+)/.exec(location.href);"
-                        + "if(!m){var html=document.documentElement?document.documentElement.innerHTML:'';html=String(html).replace(/&amp;/g,'&');"
-                        + "m=/[?&]enc=([^&\"'\\s<>]+)/.exec(html);}"
-                        + "if(m){try{enc=decodeURIComponent(m[1]);}catch(e){enc=m[1];}}"
-                        + "AndroidBridge.onEncResultRaw(" + JSONObject.quote(loginBridgeToken)
-                        + ",JSON.stringify({url:location.href,title:document.title,entry:entry,enc:enc,links:hrefs.length}));"
-                        + "}catch(e){AndroidBridge.onEncResultRaw(" + JSONObject.quote(loginBridgeToken)
-                        + ",JSON.stringify({error:String(e),url:location.href}));}})();";
-                loginWebView.evaluateJavascript(js, null);
-            }
-        }, 2800);
-        ui.postDelayed(new Runnable() {
-            @Override public void run() {
-                if (awaitingEntryForEnc && selectedCourse != null && selectedCourse.key().equals(key)) {
-                    awaitingEntryForEnc = false;
-                    StudyState.log("课程入口页提取 enc 超时");
-                    if (startChapter != null) startGateEnabled = true;
-                    chapterHintText = chapterSummaryText + " · 未获取到 enc";
-                    syncModernShell();
-                }
-            }
-        }, 12000);
-    }
-
-    private void handleEncResult(String json) {
-        try {
-            JSONObject o = new JSONObject(json);
-            if (selectedCourse == null || !selectedCourse.key().equals(entryEncCourseKey)) return;
-            if (!o.has("error")) {
-                String enc = o.optString("enc", "").trim();
-                String entry = o.optString("entry", "").trim();
-                if (!enc.isEmpty()) { chapterEnc = enc; chapterEncFor = ""; }
-                if (!entry.isEmpty() && entry.contains("enc=")) {
-                    chapterEntryHref = entry;
-                    if (chapterEnc.isEmpty()) {
-                        String e2 = Uri.parse(entry).getQueryParameter("enc");
-                        if (e2 != null) { chapterEnc = e2; chapterEncFor = ""; }
-                    }
-                } else if (!entry.isEmpty() && chapterEntryHref.isEmpty()) {
-                    chapterEntryHref = entry;
-                }
-                boolean ok = !chapterEnc.isEmpty() || CardsEnc.hasEnc(chapterEntryHref);
-                StudyState.log("课程入口页提取 enc：" + (ok ? "已获取" : "未获取"));
-                if (startChapter != null) {
-                    startGateEnabled = true;
-                    chapterHintText = chapterSummaryText + (ok ? "" : " · 未获取到 enc");
-                }
-                syncModernShell();
-            }
-        } catch (Throwable ignored) {}
-    }
-
     // ---------------------------------------------------------------- 后台刷课启停 / 权限 / 反馈
 
-    private void startStudy() {
-        if (selectedCourse == null || startChapter == null) {
-            toast("请先选择课程并等待章节就绪");
+    private void startStudyPlan() {
+        if (studyPlan.isEmpty()) {
+            toast("请先勾选至少一门课程");
             return;
         }
         if (!Settings.canDrawOverlays(this)) {
@@ -992,30 +1463,25 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         }
         if (!hasSessionCookie()) {
             toast("学习通登录已失效，请重新扫码");
-            openLoginOverlay();
+            openLoginOverlay(true);
             return;
         }
+        if (studyPlan.currentIndex() >= studyPlan.size()) {
+            studyPlan.resetCursor();
+        }
+        Prefs.saveStudyPlan(this, studyPlan);
+        lastSyncedPlanJson = Prefs.studyPlanJson(this);
         try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
-        String chapterTitle = startChapter.title.isEmpty() ? startChapter.id : startChapter.title;
-        String url = ChaoxingModels.buildStudyUrl(selectedCourse, startChapter, chapterEnc, chapterEncFor, chapterEntryHref);
-        if (!CardsEnc.hasEnc(url)) {
-            startGateEnabled = false;
-            chapterHintText = chapterSummaryText + " · 正在获取学习凭据 enc…";
-            StudyState.log("学习入口缺少 enc，先向 knowledge/cards 补取再启动…");
-            fetchEncFromCards(selectedCourse, startChapter.id, true);
-            syncModernShell();
-            return;
-        }
+
         Intent i = new Intent(this, StudyWebService.class);
-        i.setAction(StudyWebService.ACTION_START);
-        i.putExtra(StudyWebService.EXTRA_URL, url);
-        i.putExtra(StudyWebService.EXTRA_COURSE, selectedCourse.title);
-        i.putExtra(StudyWebService.EXTRA_CHAPTER, chapterTitle);
+        i.setAction(StudyWebService.ACTION_START_PLAN);
         StudyWebService.applyLive(this);
         startForegroundService(i);
         StudyState.needLogin = false;
         StudyState.lastError = "";
-        StudyState.log("已提交后台刷课：" + selectedCourse.title + " · " + chapterTitle);
+        StudyState.captchaAlert = false;
+        StudyState.captchaDetail = "";
+        StudyState.log("已提交后台刷课计划：共 " + studyPlan.size() + " 门课程");
         toast("后台刷课已启动，可切到后台或锁屏");
         syncModernShell();
     }

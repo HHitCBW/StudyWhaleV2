@@ -1,0 +1,468 @@
+package com.whale.studyhelper;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 两级课程/章节学习计划状态机（纯 Java，基于 MiniJson 序列化，支持桌面 JVM 单测）。
+ */
+final class StudyPlanManager {
+    static final String MODE_ALL_PENDING = "ALL_PENDING";
+    static final String MODE_CUSTOM = "CUSTOM";
+
+    enum UnlockState {
+        NEXT_CHAPTER,
+        ALL_FINISHED,
+        STILL_LOCKED
+    }
+
+    static final class UnlockOutcome {
+        final UnlockState state;
+        final ChaoxingModels.Chapter nextChapter;
+
+        UnlockOutcome(UnlockState state, ChaoxingModels.Chapter nextChapter) {
+            this.state = state;
+            this.nextChapter = nextChapter;
+        }
+    }
+
+    static final class CourseSelection {
+        String courseKey = "";
+        String title = "";
+        String teacher = "";
+        String courseId = "";
+        String clazzId = "";
+        String cpi = "";
+        String entryHref = "";
+        String selectionMode = MODE_ALL_PENDING;
+        List<String> selectedChapterIds = new ArrayList<String>();
+        boolean sequentialUnlock = false;
+
+        Set<String> selectedChapterIdSet() {
+            return Collections.unmodifiableSet(new LinkedHashSet<String>(selectedChapterIds));
+        }
+    }
+
+    private final List<CourseSelection> items = new ArrayList<CourseSelection>();
+    private int currentIndex = 0;
+
+    boolean isSelected(String courseKey) {
+        return get(courseKey) != null;
+    }
+
+    CourseSelection get(String courseKey) {
+        int idx = indexOf(courseKey);
+        return idx >= 0 ? items.get(idx) : null;
+    }
+
+    List<CourseSelection> items() {
+        return Collections.unmodifiableList(new ArrayList<CourseSelection>(items));
+    }
+
+    int size() {
+        return items.size();
+    }
+
+    boolean isEmpty() {
+        return items.isEmpty();
+    }
+
+    int currentIndex() {
+        return currentIndex;
+    }
+
+    void setCurrentIndex(int idx) {
+        if (idx < 0) {
+            currentIndex = 0;
+        } else if (idx > items.size()) {
+            currentIndex = items.size();
+        } else {
+            currentIndex = idx;
+        }
+    }
+
+    CourseSelection current() {
+        if (currentIndex < 0 || currentIndex >= items.size()) {
+            return null;
+        }
+        return items.get(currentIndex);
+    }
+
+    CourseSelection advanceNext() {
+        if (currentIndex < items.size()) {
+            currentIndex++;
+        }
+        return current();
+    }
+
+    void resetCursor() {
+        currentIndex = 0;
+    }
+
+    void clearAll() {
+        items.clear();
+        currentIndex = 0;
+    }
+
+    boolean toggleCourseSelect(ChaoxingModels.Course c) {
+        if (!isValidCourse(c)) {
+            return false;
+        }
+        String key = c.key();
+        int idx = indexOf(key);
+        if (idx >= 0) {
+            removeAt(idx);
+            return false;
+        }
+        items.add(fromCourse(c, MODE_ALL_PENDING, false));
+        return true;
+    }
+
+    boolean toggleChapterSelect(ChaoxingModels.Course c, String chapterId, List<ChaoxingModels.Chapter> allChapters) {
+        if (!isValidCourse(c) || isBlank(chapterId)) {
+            return false;
+        }
+        String cid = chapterId.trim();
+        if (isChapterLocked(cid, allChapters)) {
+            return false;
+        }
+        String key = c.key();
+        CourseSelection sel = get(key);
+        if (sel == null) {
+            sel = fromCourse(c, MODE_CUSTOM, false);
+            sel.selectedChapterIds.add(cid);
+            items.add(sel);
+            return true;
+        }
+        copyCourseMeta(sel, c);
+        if (!MODE_CUSTOM.equals(sel.selectionMode)) {
+            // 从 ALL_PENDING 切换为 CUSTOM 时，先把当前待学章节展开落地再执行单章反转
+            sel.selectionMode = MODE_CUSTOM;
+            sel.selectedChapterIds.clear();
+            sel.selectedChapterIds.addAll(collectPendingIds(allChapters));
+        }
+        if (sel.selectedChapterIds.contains(cid)) {
+            sel.selectedChapterIds.remove(cid);
+            if (sel.selectedChapterIds.isEmpty()) {
+                clearCourse(key);
+            }
+            return false;
+        }
+        sel.selectedChapterIds.add(cid);
+        reorderByCatalog(sel.selectedChapterIds, allChapters);
+        return true;
+    }
+
+    void selectAllPending(ChaoxingModels.Course c) {
+        if (!isValidCourse(c)) {
+            return;
+        }
+        CourseSelection sel = get(c.key());
+        if (sel == null) {
+            items.add(fromCourse(c, MODE_ALL_PENDING, false));
+            return;
+        }
+        copyCourseMeta(sel, c);
+        sel.selectionMode = MODE_ALL_PENDING;
+        sel.selectedChapterIds.clear();
+    }
+
+    void clearCourse(String courseKey) {
+        int idx = indexOf(courseKey);
+        if (idx >= 0) {
+            removeAt(idx);
+        }
+    }
+
+    boolean moveOrder(String courseKey, int delta) {
+        if (delta == 0 || isBlank(courseKey)) {
+            return false;
+        }
+        int idx = indexOf(courseKey);
+        if (idx < 0) {
+            return false;
+        }
+        int target = idx + delta;
+        if (target < 0 || target >= items.size()) {
+            return false;
+        }
+        CourseSelection active = current();
+        String activeKey = active != null ? active.courseKey : null;
+        CourseSelection moved = items.remove(idx);
+        items.add(target, moved);
+        if (activeKey != null) {
+            int newActiveIdx = indexOf(activeKey);
+            if (newActiveIdx >= 0) {
+                currentIndex = newActiveIdx;
+            }
+        }
+        return true;
+    }
+
+    void toggleSequentialUnlock(ChaoxingModels.Course c, boolean enabled) {
+        if (!isValidCourse(c)) {
+            return;
+        }
+        CourseSelection sel = get(c.key());
+        if (sel != null) {
+            copyCourseMeta(sel, c);
+            sel.sequentialUnlock = enabled;
+            return;
+        }
+        if (enabled) {
+            items.add(fromCourse(c, MODE_ALL_PENDING, true));
+        }
+    }
+
+    boolean isSequentialUnlock(String courseKey) {
+        CourseSelection sel = get(courseKey);
+        return sel != null && sel.sequentialUnlock;
+    }
+
+    String checkStateFor(String courseKey, List<ChaoxingModels.Chapter> cachedChapters) {
+        CourseSelection sel = get(courseKey);
+        if (sel == null) {
+            return "none";
+        }
+        if (MODE_ALL_PENDING.equals(sel.selectionMode)) {
+            return "all";
+        }
+        if (cachedChapters != null && !cachedChapters.isEmpty()) {
+            Set<String> pending = collectPendingIds(cachedChapters);
+            if (sel.selectedChapterIdSet().equals(pending)) {
+                return "all";
+            }
+        }
+        return "partial";
+    }
+
+    int selectedChapterCountFor(String courseKey, List<ChaoxingModels.Chapter> cachedChapters) {
+        CourseSelection sel = get(courseKey);
+        if (sel == null) {
+            return 0;
+        }
+        if (MODE_ALL_PENDING.equals(sel.selectionMode)) {
+            if (cachedChapters == null) {
+                return -1;
+            }
+            return collectPendingIds(cachedChapters).size();
+        }
+        return sel.selectedChapterIds.size();
+    }
+
+    static UnlockOutcome evaluateUnlockRefresh(List<ChaoxingModels.Chapter> refreshedChapters, String justFinishedChapterId) {
+        if (refreshedChapters == null || refreshedChapters.isEmpty()) {
+            return new UnlockOutcome(UnlockState.ALL_FINISHED, null);
+        }
+        boolean hasLockedOrRemaining = false;
+        for (ChaoxingModels.Chapter ch : refreshedChapters) {
+            if (ch == null) {
+                continue;
+            }
+            boolean isJustFinished = justFinishedChapterId != null && justFinishedChapterId.equals(ch.id);
+            if (!ch.finished && !ch.unlock && !isJustFinished) {
+                return new UnlockOutcome(UnlockState.NEXT_CHAPTER, ch);
+            }
+            if (ch.unlock || (!ch.finished && !isJustFinished)) {
+                hasLockedOrRemaining = true;
+            }
+        }
+        return new UnlockOutcome(
+                hasLockedOrRemaining ? UnlockState.STILL_LOCKED : UnlockState.ALL_FINISHED,
+                null
+        );
+    }
+
+    String toJson() {
+        Map<String, Object> root = new LinkedHashMap<String, Object>();
+        root.put("v", Integer.valueOf(1));
+        root.put("currentIndex", Integer.valueOf(currentIndex));
+        List<Object> arr = new ArrayList<Object>(items.size());
+        for (CourseSelection sel : items) {
+            Map<String, Object> obj = new LinkedHashMap<String, Object>();
+            obj.put("courseKey", nonNull(sel.courseKey));
+            obj.put("title", nonNull(sel.title));
+            obj.put("teacher", nonNull(sel.teacher));
+            obj.put("courseId", nonNull(sel.courseId));
+            obj.put("clazzId", nonNull(sel.clazzId));
+            obj.put("cpi", nonNull(sel.cpi));
+            obj.put("entryHref", nonNull(sel.entryHref));
+            obj.put("selectionMode", MODE_CUSTOM.equals(sel.selectionMode) ? MODE_CUSTOM : MODE_ALL_PENDING);
+            obj.put("selectedChapterIds", MODE_CUSTOM.equals(sel.selectionMode)
+                    ? new ArrayList<String>(sel.selectedChapterIds)
+                    : Collections.<String>emptyList());
+            obj.put("sequentialUnlock", Boolean.valueOf(sel.sequentialUnlock));
+            arr.add(obj);
+        }
+        root.put("items", arr);
+        return MiniJson.stringify(root);
+    }
+
+    static StudyPlanManager fromJson(String json) {
+        StudyPlanManager plan = new StudyPlanManager();
+        if (isBlank(json)) {
+            return plan;
+        }
+        try {
+            Map<String, Object> root = MiniJson.parseObject(json);
+            List<Object> arr = MiniJson.asList(root, "items");
+            Set<String> seenKeys = new LinkedHashSet<String>();
+            for (Object elem : arr) {
+                if (!(elem instanceof Map)) {
+                    continue;
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> m = (Map<String, Object>) elem;
+                String courseId = MiniJson.asString(m, "courseId", "").trim();
+                String clazzId = MiniJson.asString(m, "clazzId", "").trim();
+                String courseKey = MiniJson.asString(m, "courseKey", "").trim();
+                if (courseKey.isEmpty() && !courseId.isEmpty() && !clazzId.isEmpty()) {
+                    courseKey = courseId + "|" + clazzId;
+                }
+                if (courseKey.isEmpty() || seenKeys.contains(courseKey)) {
+                    continue;
+                }
+                CourseSelection sel = new CourseSelection();
+                sel.courseKey = courseKey;
+                sel.courseId = courseId;
+                sel.clazzId = clazzId;
+                sel.title = MiniJson.asString(m, "title", "");
+                sel.teacher = MiniJson.asString(m, "teacher", "");
+                sel.cpi = MiniJson.asString(m, "cpi", "");
+                sel.entryHref = MiniJson.asString(m, "entryHref", "");
+                String mode = MiniJson.asString(m, "selectionMode", MODE_ALL_PENDING);
+                sel.selectionMode = MODE_CUSTOM.equals(mode) ? MODE_CUSTOM : MODE_ALL_PENDING;
+                sel.sequentialUnlock = MiniJson.asBool(m, "sequentialUnlock", false);
+
+                if (MODE_CUSTOM.equals(sel.selectionMode)) {
+                    Set<String> dedupIds = new LinkedHashSet<String>();
+                    for (Object idObj : MiniJson.asList(m, "selectedChapterIds")) {
+                        if (idObj instanceof String) {
+                            String id = ((String) idObj).trim();
+                            if (!id.isEmpty()) {
+                                dedupIds.add(id);
+                            }
+                        }
+                    }
+                    if (dedupIds.isEmpty()) {
+                        continue;
+                    }
+                    sel.selectedChapterIds.addAll(dedupIds);
+                }
+
+                seenKeys.add(courseKey);
+                plan.items.add(sel);
+            }
+            int idx = (int) MiniJson.asLong(root, "currentIndex", 0L);
+            plan.setCurrentIndex(idx);
+        } catch (Throwable ignored) {
+            return new StudyPlanManager();
+        }
+        return plan;
+    }
+
+    private int indexOf(String courseKey) {
+        if (isBlank(courseKey)) {
+            return -1;
+        }
+        for (int i = 0; i < items.size(); i++) {
+            if (courseKey.equals(items.get(i).courseKey)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void removeAt(int idx) {
+        items.remove(idx);
+        if (items.isEmpty()) {
+            currentIndex = 0;
+            return;
+        }
+        if (idx < currentIndex) {
+            currentIndex--;
+        }
+        if (currentIndex > items.size()) {
+            currentIndex = items.size();
+        } else if (currentIndex < 0) {
+            currentIndex = 0;
+        }
+    }
+
+    private static CourseSelection fromCourse(ChaoxingModels.Course c, String mode, boolean sequentialUnlock) {
+        CourseSelection sel = new CourseSelection();
+        sel.courseKey = c.key();
+        sel.selectionMode = mode;
+        sel.sequentialUnlock = sequentialUnlock;
+        copyCourseMeta(sel, c);
+        return sel;
+    }
+
+    private static void copyCourseMeta(CourseSelection sel, ChaoxingModels.Course c) {
+        sel.courseKey = c.key();
+        sel.courseId = nonNull(c.courseId);
+        sel.clazzId = nonNull(c.clazzId);
+        sel.title = nonNull(c.title);
+        sel.teacher = nonNull(c.teacher);
+        sel.cpi = nonNull(c.cpi);
+        sel.entryHref = nonNull(c.entryHref);
+    }
+
+    private static Set<String> collectPendingIds(List<ChaoxingModels.Chapter> chapters) {
+        if (chapters == null || chapters.isEmpty()) {
+            return Collections.emptySet();
+        }
+        Set<String> pending = new LinkedHashSet<String>();
+        for (ChaoxingModels.Chapter ch : chapters) {
+            if (ch != null && !ch.finished && !ch.unlock && !isBlank(ch.id)) {
+                pending.add(ch.id);
+            }
+        }
+        return pending;
+    }
+
+    private static boolean isChapterLocked(String chapterId, List<ChaoxingModels.Chapter> chapters) {
+        if (chapters == null) {
+            return false;
+        }
+        for (ChaoxingModels.Chapter ch : chapters) {
+            if (ch != null && chapterId.equals(ch.id)) {
+                return ch.unlock;
+            }
+        }
+        return false;
+    }
+
+    private static void reorderByCatalog(List<String> ids, List<ChaoxingModels.Chapter> catalog) {
+        if (catalog == null || catalog.isEmpty() || ids.size() <= 1) {
+            return;
+        }
+        Set<String> current = new LinkedHashSet<String>(ids);
+        List<String> ordered = new ArrayList<String>(current.size());
+        for (ChaoxingModels.Chapter ch : catalog) {
+            if (ch != null && current.remove(ch.id)) {
+                ordered.add(ch.id);
+            }
+        }
+        ordered.addAll(current);
+        ids.clear();
+        ids.addAll(ordered);
+    }
+
+    private static boolean isValidCourse(ChaoxingModels.Course c) {
+        return c != null && !isBlank(c.courseId) && !isBlank(c.clazzId);
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.trim().isEmpty();
+    }
+
+    private static String nonNull(String s) {
+        return s == null ? "" : s;
+    }
+}

@@ -27,6 +27,11 @@
     --slider-bg: rgba(184, 84, 52, 0.12);
     --slider-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
     --live-green: #16A34A;
+    --danger: #B91C1C;
+    --danger-bg: rgba(220, 38, 38, 0.08);
+    --danger-stroke: rgba(220, 38, 38, 0.32);
+    --ok: #166534;
+    --ok-bg: rgba(22, 163, 74, 0.10);
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
@@ -90,7 +95,7 @@
   .back-btn:active { transform: scale(0.92); }
   .sub-title { font-size: 18px; font-weight: 800; color: var(--navy); letter-spacing: -0.02em; }
 
-  /* Top Slide-Down Live Log Drawer (首页最顶端：开始刷课后由上向下展开) */
+  /* Top Slide-Down Live Log Drawer */
   .live-log-shell {
     display: grid;
     grid-template-rows: 0fr;
@@ -111,9 +116,7 @@
     margin-bottom: 14px;
     pointer-events: auto;
   }
-  .live-log-inner {
-    overflow: hidden;
-  }
+  .live-log-inner { overflow: hidden; }
   .live-log-card {
     background: var(--surface);
     border: 1px solid var(--soft-stroke);
@@ -129,9 +132,7 @@
     display: inline-flex; align-items: center; gap: 7px;
     font-size: 12.5px; font-weight: 700; color: var(--navy);
   }
-  .live-log-actions {
-    display: inline-flex; align-items: center; gap: 10px;
-  }
+  .live-log-actions { display: inline-flex; align-items: center; gap: 10px; }
   .text-link-btn {
     border: 0; background: transparent; padding: 2px 0;
     color: var(--accent); font-size: 12px; font-weight: 600;
@@ -176,6 +177,9 @@
     font-size: 11.5px; font-weight: 600; white-space: nowrap;
     background: var(--soft-bg); color: var(--soft-text); border: 1px solid var(--soft-stroke);
   }
+  .pill-warn { background: var(--danger-bg); color: var(--danger); border-color: var(--danger-stroke); }
+  .pill-ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+  .pill-muted { background: var(--input-bg); color: var(--muted); border-color: var(--stroke); }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); transition: background-color .2s ease; }
   .dot.live { background: var(--live-green); }
   .dot.pulse { animation: pulse 1.8s infinite; }
@@ -184,6 +188,31 @@
     70% { box-shadow: 0 0 0 7px rgba(22, 163, 74, 0); }
     100% { box-shadow: 0 0 0 0 rgba(22, 163, 74, 0); }
   }
+
+  /* Captcha & Notice & Warn Banners */
+  .captcha-banner {
+    display: none;
+    border-radius: 16px;
+    padding: 13px 14px;
+    margin-bottom: 13px;
+    background: var(--danger-bg);
+    border: 1.5px solid var(--danger-stroke);
+    color: var(--ink);
+  }
+  .captcha-banner.show { display: block; }
+  .captcha-banner.flash { animation: captchaPulse .6s ease 2; }
+  @keyframes captchaPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0); }
+    50% { box-shadow: 0 0 0 5px rgba(220, 38, 38, 0.20); }
+  }
+  .captcha-hd {
+    display: flex; align-items: flex-start; gap: 9px;
+    margin-bottom: 10px;
+  }
+  .captcha-ic { color: var(--danger); margin-top: 1px; flex-shrink: 0; }
+  .captcha-title { font-size: 13.5px; font-weight: 800; color: var(--danger); line-height: 1.35; }
+  .captcha-detail { font-size: 12px; color: var(--ink); margin-top: 3px; line-height: 1.45; opacity: 0.9; }
+  .captcha-actions { display: flex; gap: 8px; }
 
   .notice {
     border-radius: 14px; padding: 10px 12px 10px 14px; margin-bottom: 13px;
@@ -206,6 +235,7 @@
   }
   .warn-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .meta-row { font-size: 13px; color: var(--muted); line-height: 1.55; margin-bottom: 10px; }
+  .tag-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
   .prog-meta {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     font-size: 11.5px; color: var(--muted); font-weight: 600; margin-bottom: 6px;
@@ -228,13 +258,17 @@
     transition: transform .16s cubic-bezier(.34,1.56,.64,1), opacity .15s, background-color .2s ease;
   }
   .btn:active { transform: scale(0.965); }
+  .btn:disabled { opacity: 0.45; pointer-events: none; }
   .btn-primary { background: var(--accent); color: var(--on-primary); }
   .btn-soft { background: var(--soft-bg); color: var(--soft-text); border-color: var(--soft-stroke); }
   .btn-outline { background: var(--input-bg); color: var(--ink); border-color: var(--stroke); }
+  .btn-danger { background: var(--danger-bg); color: var(--danger); border-color: var(--danger-stroke); }
   .btn-sm { height: 33px; padding: 0 11px; width: auto; font-size: 12px; border-radius: 10px; gap: 5px; }
+  .btn-xs { height: 28px; padding: 0 9px; width: auto; font-size: 11.5px; border-radius: 8px; gap: 4px; }
 
   /* Grid & Tiles */
   .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
   .quick-tile {
     background: var(--input-bg); border: 1px solid var(--stroke);
     border-radius: 14px; padding: 13px 14px; cursor: pointer; text-align: left;
@@ -250,7 +284,7 @@
   .quick-tile-t { font-size: 13.5px; font-weight: 700; color: var(--navy); }
   .quick-tile-s { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
 
-  /* Course List */
+  /* Two-Level Course & Chapter Tree */
   .search-wrap { margin-bottom: 10px; display: none; position: relative; }
   .search-wrap.show { display: block; }
   .search-ic {
@@ -258,18 +292,171 @@
     color: var(--muted); pointer-events: none;
   }
   .search-wrap .input { padding-left: 36px; height: 40px; font-size: 13px; }
-  .course-list { display: flex; flex-direction: column; gap: 7px; }
-  .course-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 11px 13px; border-radius: 13px;
-    border: 1.5px solid var(--stroke); background: var(--input-bg);
-    cursor: pointer; text-align: left; width: 100%;
-    transition: border-color .16s, background-color .16s, transform .14s cubic-bezier(.34,1.56,.64,1);
+  .course-list { display: flex; flex-direction: column; gap: 8px; }
+  .tree-card {
+    border-radius: 14px;
+    border: 1.5px solid var(--stroke);
+    background: var(--input-bg);
+    overflow: hidden;
+    transition: border-color .16s ease, background-color .16s ease;
   }
-  .course-item:active { transform: scale(0.98); }
-  .course-item.active { border-color: var(--accent); background: var(--soft-bg); }
-  .course-name { font-size: 13.5px; font-weight: 700; color: var(--navy); line-height: 1.35; }
-  .course-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .tree-card.selected { border-color: var(--accent); background: var(--soft-bg); }
+  .tree-course-row {
+    display: flex; align-items: center; gap: 9px;
+    padding: 10px 11px;
+  }
+  .chk-btn {
+    width: 24px; height: 24px; padding: 0; border: 0; background: transparent;
+    color: var(--muted); cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 7px;
+  }
+  .chk-btn.checked { color: var(--accent); }
+  .chk-btn:active { transform: scale(0.90); }
+  .tree-info { flex: 1; min-width: 0; cursor: pointer; }
+  .course-name { font-size: 13.5px; font-weight: 700; color: var(--navy); line-height: 1.35; word-break: break-word; }
+  .course-meta-line { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 3px; }
+  .course-sub { font-size: 11.5px; color: var(--muted); }
+  .micro-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 1.5px 7px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 700;
+    background: var(--surface); color: var(--soft-text); border: 1px solid var(--soft-stroke);
+  }
+  .micro-badge.muted { color: var(--muted); border-color: var(--stroke); }
+  .micro-badge.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+  .tree-ctrls { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .order-btn {
+    width: 26px; height: 26px; border-radius: 8px;
+    border: 1px solid var(--stroke); background: var(--surface);
+    color: var(--ink); padding: 0; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .order-btn:disabled { opacity: 0.32; pointer-events: none; }
+  .order-btn:active { transform: scale(0.90); }
+  .expand-btn {
+    height: 28px; padding: 0 8px; border-radius: 8px;
+    border: 1px solid var(--stroke); background: var(--surface);
+    color: var(--ink); font-size: 11.5px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 3px; cursor: pointer;
+  }
+  .expand-btn:active { transform: scale(0.94); }
+  .expand-btn svg { transition: transform .18s ease; }
+  .expand-btn.open svg { transform: rotate(180deg); }
+
+  .chapter-drawer {
+    border-top: 1px solid var(--stroke);
+    background: var(--surface);
+    padding: 10px 11px 11px;
+  }
+  .chapter-toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    margin-bottom: 8px; flex-wrap: wrap;
+  }
+  .chapter-toolbar-left { display: flex; gap: 6px; }
+  .unlock-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px; border-radius: 10px; margin-bottom: 8px;
+    background: var(--input-bg); border: 1px solid var(--stroke);
+  }
+  .unlock-row.highlight {
+    background: var(--soft-bg); border-color: var(--soft-stroke);
+  }
+  .unlock-title { font-size: 12px; font-weight: 700; color: var(--navy); }
+  .unlock-sub { font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .switch-sm { width: 38px; height: 22px; }
+  .switch-sm::after { width: 16px; height: 16px; }
+  .switch-sm.on::after { transform: translateX(16px); }
+
+  .chapter-list {
+    display: flex; flex-direction: column; gap: 4px;
+    max-height: 240px; overflow-y: auto;
+  }
+  .ch-row {
+    display: flex; align-items: center; gap: 8px;
+    padding: 7px 8px; border-radius: 9px;
+    border: 1px solid transparent; background: var(--input-bg);
+    text-align: left; width: 100%; cursor: pointer; color: var(--ink);
+    transition: border-color .14s ease, background-color .14s ease;
+  }
+  .ch-row.selected { border-color: var(--soft-stroke); background: var(--soft-bg); }
+  .ch-row.locked { opacity: 0.58; cursor: not-allowed; }
+  .ch-title { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; color: var(--ink); line-height: 1.35; word-break: break-word; }
+
+  /* Dashboard Segmented Tabs */
+  .dash-seg {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+    padding: 4px; border-radius: 14px;
+    background: var(--surface); border: 1px solid var(--stroke);
+    margin-bottom: 13px; box-shadow: var(--shadow);
+  }
+  .dash-seg-btn {
+    height: 36px; border: 0; border-radius: 10px;
+    background: transparent; color: var(--muted);
+    font-size: 12.5px; font-weight: 700; cursor: pointer;
+    transition: background-color .16s ease, color .16s ease;
+  }
+  .dash-seg-btn.active { background: var(--accent); color: var(--on-primary); }
+  .dash-pane { display: none; }
+  .dash-pane.active { display: block; }
+
+  /* Review & Cache Cards */
+  .review-list, .cache-list { display: flex; flex-direction: column; gap: 10px; }
+  .review-card, .cache-card {
+    background: var(--input-bg); border: 1px solid var(--stroke);
+    border-radius: 14px; padding: 12px 13px;
+  }
+  .q-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 7px; }
+  .q-loc { font-size: 11px; color: var(--muted); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .q-stem { font-size: 13px; font-weight: 700; color: var(--navy); line-height: 1.5; margin-bottom: 7px; word-break: break-word; }
+  .q-opts {
+    display: flex; flex-direction: column; gap: 3px;
+    margin-bottom: 8px; padding-left: 8px; border-left: 2px solid var(--stroke);
+    font-size: 12px; color: var(--muted); line-height: 1.45;
+  }
+  .ai-ans-box {
+    background: var(--surface); border: 1px solid var(--soft-stroke);
+    border-radius: 10px; padding: 8px 10px; margin-bottom: 9px;
+    font-size: 12px; color: var(--ink); line-height: 1.5; word-break: break-word;
+  }
+  .ai-ans-lbl { font-size: 11px; font-weight: 700; color: var(--soft-text); margin-bottom: 3px; }
+  .q-actions { display: flex; justify-content: flex-end; gap: 7px; }
+  .cache-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  .cache-ans { font-size: 12px; color: var(--soft-text); background: var(--soft-bg); border-radius: 8px; padding: 6px 9px; line-height: 1.45; word-break: break-word; }
+  .del-btn {
+    width: 28px; height: 28px; border-radius: 8px; padding: 0;
+    border: 1px solid var(--stroke); background: var(--surface);
+    color: var(--muted); cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .del-btn:active { transform: scale(0.92); color: var(--danger); }
+
+  /* Inline Probe & Update Result Panels */
+  .probe-res {
+    display: none; margin-top: 10px; padding: 9px 11px; border-radius: 11px;
+    font-size: 12px; line-height: 1.5; border: 1px solid var(--stroke);
+    background: var(--input-bg); color: var(--ink);
+  }
+  .probe-res.show { display: block; }
+  .probe-res.ok { background: var(--ok-bg); border-color: transparent; color: var(--ok); }
+  .probe-res.err { background: var(--danger-bg); border-color: var(--danger-stroke); color: var(--danger); }
+  .update-box {
+    display: none; margin-bottom: 12px; padding: 11px 12px; border-radius: 12px;
+    border: 1px solid var(--soft-stroke); background: var(--soft-bg);
+    font-size: 12.5px; color: var(--ink); line-height: 1.5;
+  }
+  .update-box.show { display: block; }
+  .update-notes {
+    margin: 7px 0 9px; padding: 8px 10px; border-radius: 9px;
+    background: var(--surface); border: 1px solid var(--stroke);
+    font-size: 11.5px; color: var(--muted); white-space: pre-wrap; max-height: 140px; overflow-y: auto;
+  }
+  .collapse-hd {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    width: 100%; border: 0; background: transparent; padding: 0; cursor: pointer; text-align: left;
+  }
+  .collapse-body { display: none; margin-top: 12px; }
+  .collapse-body.open { display: block; }
 
   /* Key-Value List */
   .kv-list { display: flex; flex-direction: column; }
@@ -282,7 +469,7 @@
   .kv-k { color: var(--muted); flex-shrink: 0; }
   .kv-v { color: var(--navy); font-weight: 600; text-align: right; word-break: break-word; }
 
-  /* Bar Chart (7-day staggered grow) */
+  /* Bar Chart */
   .bar-chart {
     display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px;
     align-items: end; height: 114px; padding-top: 16px;
@@ -338,8 +525,8 @@
     transition: border-color .15s ease;
   }
   .input:focus { border-color: var(--accent); }
-  .input[aria-invalid="true"] { border-color: #DC2626; }
-  .field-err { font-size: 11.5px; color: #DC2626; margin-top: 5px; display: none; }
+  .input[aria-invalid="true"] { border-color: var(--danger); }
+  .field-err { font-size: 11.5px; color: var(--danger); margin-top: 5px; display: none; }
   .field-err.show { display: block; }
   .input-group { position: relative; display: flex; align-items: center; }
   .input-group .input { padding-right: 54px; }
@@ -363,7 +550,7 @@
   .seg-btn {
     height: 36px; border-radius: 10px; border: 1px solid var(--stroke);
     background: var(--input-bg); color: var(--ink);
-    font-size: 12.5px; font-weight: 700; cursor: pointer;
+    font-size: 12px; font-weight: 700; cursor: pointer; padding: 0 2px;
     transition: background-color .16s ease, color .16s ease, transform .14s ease;
   }
   .seg-btn:active { transform: scale(0.95); }
@@ -486,135 +673,47 @@
   @keyframes fadeSoft     { from { opacity: 0; transform: translate3d(0, 6px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
 
   /* Welcome Splash + 共享元素 FLIP 缩放飞入左上角（先清文字再显主页，确保 0 重合 + 0px 精准接力） */
-  body.splash-active .app {
-    opacity: 0;
-  }
-  body.splash-revealing .app {
-    opacity: 1;
-    transition: opacity .36s ease .18s;
-  }
-  body.splash-active .view.active {
-    transform: translate3d(0, 12px, 0);
-  }
-  body.splash-revealing .view.active {
-    transform: translate3d(0, 0, 0);
-    transition: transform .42s cubic-bezier(0.22, 1, 0.36, 1) .18s;
-  }
-  body.splash-active .dock-wrap {
-    opacity: 0;
-    transform: translate3d(0, 16px, 0);
-    transition: opacity .32s ease, transform .38s cubic-bezier(0.22, 1, 0.36, 1);
-  }
-  body.splash-revealing .dock-wrap {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-    transition: opacity .36s ease .24s, transform .42s cubic-bezier(0.22, 1, 0.36, 1) .20s;
-  }
-  .brand-badge.handing-off {
-    opacity: 0 !important;
-  }
+  body.splash-active .app { opacity: 0; }
+  body.splash-revealing .app { opacity: 1; transition: opacity .36s ease .18s; }
+  body.splash-active .view.active { transform: translate3d(0, 12px, 0); }
+  body.splash-revealing .view.active { transform: translate3d(0, 0, 0); transition: transform .42s cubic-bezier(0.22, 1, 0.36, 1) .18s; }
+  body.splash-active .dock-wrap { opacity: 0; transform: translate3d(0, 16px, 0); transition: opacity .32s ease, transform .38s cubic-bezier(0.22, 1, 0.36, 1); }
+  body.splash-revealing .dock-wrap { opacity: 1; transform: translate3d(0, 0, 0); transition: opacity .36s ease .24s, transform .42s cubic-bezier(0.22, 1, 0.36, 1) .20s; }
+  .brand-badge.handing-off { opacity: 0 !important; }
   .welcome-overlay {
-    position: fixed;
-    inset: 0;
-    z-index: 120;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
+    position: fixed; inset: 0; z-index: 120;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
     padding: 32px 24px calc(26px + env(safe-area-inset-bottom, 0px));
     background-color: var(--bg);
     transition: background-color .34s ease .18s;
-    cursor: pointer;
-    user-select: none;
+    cursor: pointer; user-select: none;
   }
-  .welcome-overlay.leaving {
-    background-color: transparent;
-    pointer-events: none;
-  }
-  .welcome-overlay.gone {
-    display: none;
-  }
-  .welcome-center {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    transform: translateY(-18px);
-  }
+  .welcome-overlay.leaving { background-color: transparent; pointer-events: none; }
+  .welcome-overlay.gone { display: none; }
+  .welcome-center { display: flex; flex-direction: column; align-items: center; text-align: center; transform: translateY(-18px); }
   .welcome-badge {
-    width: 88px;
-    height: 88px;
-    border-radius: 26px;
-    background: var(--soft-bg);
-    border: 1.5px solid var(--soft-stroke);
-    color: var(--accent);
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    width: 88px; height: 88px; border-radius: 26px;
+    background: var(--soft-bg); border: 1.5px solid var(--soft-stroke); color: var(--accent);
+    display: flex; align-items: center; justify-content: center;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.06);
-    transform-origin: center center;
-    will-change: transform, box-shadow;
+    transform-origin: center center; will-change: transform, box-shadow;
     animation: welcomeBadgeIn .46s cubic-bezier(0.22, 1, 0.36, 1) both;
   }
-  .welcome-badge.flying {
-    animation: none;
-    box-shadow: none;
-    transition: transform .62s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .32s ease;
-  }
-  @keyframes welcomeBadgeIn {
-    from { opacity: 0; transform: scale(0.86) translate3d(0, 10px, 0); }
-    to   { opacity: 1; transform: scale(1) translate3d(0, 0, 0); }
-  }
-  /* 外层仅负责离场淡出，内层负责入场动画，避免 animation-fill-mode: both 覆盖离场 opacity/transform */
-  .welcome-copy {
-    margin-top: 22px;
-    will-change: opacity, transform;
-    transition: opacity .16s ease-out, transform .18s cubic-bezier(0.22, 1, 0.36, 1);
-  }
-  .welcome-copy-inner {
-    animation: welcomeCopyIn .48s cubic-bezier(0.22, 1, 0.36, 1) .08s both;
-  }
-  .welcome-overlay.leaving .welcome-copy {
-    opacity: 0;
-    transform: translate3d(0, -10px, 0);
-  }
-  @keyframes welcomeCopyIn {
-    from { opacity: 0; transform: translate3d(0, 10px, 0); }
-    to   { opacity: 1; transform: translate3d(0, 0, 0); }
-  }
-  .welcome-greeting {
-    font-size: 21px;
-    font-weight: 800;
-    color: var(--navy);
-    letter-spacing: -0.02em;
-    line-height: 1.3;
-  }
-  .welcome-sub {
-    font-size: 13px;
-    color: var(--muted);
-    margin-top: 6px;
-  }
+  .welcome-badge.flying { animation: none; box-shadow: none; transition: transform .62s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .32s ease; }
+  @keyframes welcomeBadgeIn { from { opacity: 0; transform: scale(0.86) translate3d(0, 10px, 0); } to { opacity: 1; transform: scale(1) translate3d(0, 0, 0); } }
+  .welcome-copy { margin-top: 22px; will-change: opacity, transform; transition: opacity .16s ease-out, transform .18s cubic-bezier(0.22, 1, 0.36, 1); }
+  .welcome-copy-inner { animation: welcomeCopyIn .48s cubic-bezier(0.22, 1, 0.36, 1) .08s both; }
+  .welcome-overlay.leaving .welcome-copy { opacity: 0; transform: translate3d(0, -10px, 0); }
+  @keyframes welcomeCopyIn { from { opacity: 0; transform: translate3d(0, 10px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
+  .welcome-greeting { font-size: 21px; font-weight: 800; color: var(--navy); letter-spacing: -0.02em; line-height: 1.3; }
+  .welcome-sub { font-size: 13px; color: var(--muted); margin-top: 6px; }
   .welcome-hint {
-    position: absolute;
-    left: 20px;
-    right: 20px;
-    bottom: calc(22px + env(safe-area-inset-bottom, 0px));
-    text-align: center;
-    font-size: 12px;
-    line-height: 1.5;
-    color: var(--muted);
-    opacity: 0;
-    transition: opacity .24s ease, transform .24s ease;
-    pointer-events: none;
+    position: absolute; left: 20px; right: 20px; bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+    text-align: center; font-size: 12px; line-height: 1.5; color: var(--muted);
+    opacity: 0; transition: opacity .24s ease, transform .24s ease; pointer-events: none;
   }
-  .welcome-hint.show {
-    opacity: 0.85;
-  }
-  .welcome-overlay.leaving .welcome-hint {
-    opacity: 0 !important;
-    transform: translate3d(0, 6px, 0);
-    transition: opacity .14s ease-out, transform .16s ease-out;
-  }
+  .welcome-hint.show { opacity: 0.85; }
+  .welcome-overlay.leaving .welcome-hint { opacity: 0 !important; transform: translate3d(0, 6px, 0); transition: opacity .14s ease-out, transform .16s ease-out; }
 
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
@@ -655,7 +754,7 @@
       </div>
       <div>
         <div class="brand-title">网课小鲸鱼</div>
-        <div class="brand-sub tabular" id="verSub">v2.12.4</div>
+        <div class="brand-sub tabular" id="verSub">v3.0.0</div>
       </div>
     </div>
     <div class="top-actions">
@@ -703,8 +802,26 @@
       </div>
     </div>
 
+    <!-- 安全验证 / 滑块告警横幅（2A 引导） -->
+    <div class="captcha-banner" id="captchaBanner" role="alert">
+      <div class="captcha-hd">
+        <svg class="ic captcha-ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3l7 3v5.5c0 4.6-3 7.8-7 9.5-4-1.7-7-4.9-7-9.5V6l7-3z"/>
+          <path d="M12 8.5v4.2M12 16.2h.01"/>
+        </svg>
+        <div style="min-width:0">
+          <div class="captcha-title">检测到安全验证 / 滑块，已暂停播放</div>
+          <div class="captcha-detail" id="captchaDetailText">请重新扫码登录学习通或在客户端完成安全验证后，再重新点击「开始刷课」。</div>
+        </div>
+      </div>
+      <div class="captcha-actions">
+        <button type="button" class="btn btn-danger btn-sm" onclick="callNative('openLogin')">去重新登录</button>
+        <button type="button" class="btn btn-outline btn-sm" onclick="callNative('dismissCaptchaAlert')">知道了</button>
+      </div>
+    </div>
+
     <div class="notice" id="noticeBox">
-      <span>v2.12.4：沿用克劳德暖纸质感，升级纯矢量图标、液态玻璃滑块导航，并强化防跨页串台与防重复提交保护。</span>
+      <span>v3.0.0：支持多课与指定章节队列、闯关自动解锁、本地题库缓存、待复核队列、AI 连通探测与挂机护栏。</span>
       <button type="button" class="notice-close" aria-label="关闭提示" onclick="dismissNotice()">
         <svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
       </button>
@@ -726,6 +843,7 @@
         <div class="card-title">后台刷课引擎</div>
         <div class="pill"><span class="dot" id="runDot"></span><span id="runLabel">待命中</span></div>
       </div>
+      <div class="tag-row" id="engineTags" style="display:none"></div>
       <div class="meta-row" id="courseMeta">尚未登录 · 请点击下方「扫码登录」</div>
       <div class="prog-meta">
         <span id="progChapterLabel">等待开始播放</span>
@@ -737,8 +855,11 @@
 
     <div class="card">
       <div class="card-hd">
-        <div class="card-title">课程选择</div>
-        <div style="display:flex;gap:6px">
+        <div style="display:flex;align-items:center;gap:7px;min-width:0">
+          <div class="card-title">课程与章节</div>
+          <span class="pill tabular" id="planCountPill" style="display:none">已选 0 门</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0">
           <button type="button" class="btn btn-outline btn-sm" onclick="callNative('openLogin')">
             <svg class="ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1.5"/><rect x="14" y="3.5" width="6.5" height="6.5" rx="1.5"/>
@@ -762,7 +883,7 @@
                autocorrect="off" autocapitalize="none" spellcheck="false" oninput="onCourseFilter(this.value)" />
       </div>
       <div class="course-list" id="courseList">
-        <div class="meta-row" style="margin:0">登录后点「刷新课程」，课程列表会直接出现在这里。</div>
+        <div class="meta-row" style="margin:0">登录后点「刷新课程」，勾选课程即可加入学习队列。</div>
       </div>
       <div class="meta-row" id="chapterHint" style="margin:10px 0 0;display:none"></div>
     </div>
@@ -781,7 +902,7 @@
             </svg>
           </div>
           <div class="quick-tile-t">全部详细设置</div>
-          <div class="quick-tile-s">答题源 / 保活 / 倍速 / 门槛</div>
+          <div class="quick-tile-s">AI 备源 / 护栏 / 保活 / 更新</div>
         </button>
         <button type="button" class="quick-tile" onclick="switchTab('dash')">
           <div class="quick-tile-ic">
@@ -790,7 +911,7 @@
             </svg>
           </div>
           <div class="quick-tile-t">运行仪表盘</div>
-          <div class="quick-tile-s">7 天趋势与完整运行日志</div>
+          <div class="quick-tile-s" id="quickDashSub">趋势 / 待复核 / 本地题库</div>
         </button>
       </div>
     </div>
@@ -826,33 +947,80 @@
     </div>
   </section>
 
-  <!-- 视图 3：仪表盘 -->
+  <!-- 视图 3：仪表盘（运行概览 / 待复核 / 本地题库） -->
   <section id="v-dash" class="view">
-    <div class="card">
-      <div class="card-hd">
-        <div class="card-title">近 7 天自动看课趋势</div>
-        <span class="pill tabular" id="dashTotalPill">0 小时 0 分</span>
-      </div>
-      <div class="bar-chart" id="weekChart"></div>
+    <div class="dash-seg" role="tablist" aria-label="仪表盘视图切换">
+      <button type="button" role="tab" class="dash-seg-btn active" data-pane="overview" onclick="switchDashPane('overview')">运行概览</button>
+      <button type="button" role="tab" class="dash-seg-btn tabular" data-pane="review" id="tabReviewBtn" onclick="switchDashPane('review')">待复核 (0)</button>
+      <button type="button" role="tab" class="dash-seg-btn tabular" data-pane="cache" id="tabCacheBtn" onclick="switchDashPane('cache')">本地题库 (0)</button>
     </div>
 
-    <div class="card">
-      <div class="card-hd">
-        <div class="card-title">实时运行概览</div>
-        <span class="pill" id="dashSvcPill">已停止</span>
-      </div>
-      <div class="kv-list" id="dashKv"></div>
-    </div>
-
-    <div class="card">
-      <div class="card-hd">
-        <div class="card-title">最近运行日志</div>
-        <div style="display:flex;gap:6px">
-          <button type="button" class="btn btn-soft btn-sm" id="btnLogExpand" onclick="toggleLogExpand()">展开</button>
-          <button type="button" class="btn btn-outline btn-sm" onclick="callNative('copyLogs')">复制日志</button>
+    <!-- 子面板 1：运行概览 -->
+    <div class="dash-pane active" id="dash-pane-overview">
+      <div class="card">
+        <div class="card-hd">
+          <div class="card-title">近 7 天自动看课趋势</div>
+          <span class="pill tabular" id="dashTotalPill">0 小时 0 分</span>
         </div>
+        <div class="bar-chart" id="weekChart"></div>
       </div>
-      <div class="log-box" id="logBox">等待同步原生日志…</div>
+
+      <div class="card">
+        <div class="card-hd">
+          <div class="card-title">实时运行概览</div>
+          <span class="pill" id="dashSvcPill">已停止</span>
+        </div>
+        <div class="kv-list" id="dashKv"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <div class="card-title">最近运行日志</div>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn btn-soft btn-sm" id="btnLogExpand" onclick="toggleLogExpand()">展开</button>
+            <button type="button" class="btn btn-outline btn-sm" onclick="callNative('copyLogs')">复制日志</button>
+          </div>
+        </div>
+        <div class="log-box" id="logBox">等待同步原生日志…</div>
+      </div>
+    </div>
+
+    <!-- 子面板 2：待复核队列 -->
+    <div class="dash-pane" id="dash-pane-review">
+      <div class="card">
+        <div class="card-hd">
+          <div class="card-title">待复核题目队列</div>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span class="pill tabular" id="reviewCountPill">0 条</span>
+            <button type="button" class="btn btn-outline btn-sm" id="btnClearReview" onclick="callNative('clearReview')">全部清空</button>
+          </div>
+        </div>
+        <div class="meta-row" style="margin-bottom:10px">主观题与低置信度客观题会自动暂存此处，方便你复查或手动补交。</div>
+        <div class="review-list" id="reviewList"></div>
+      </div>
+    </div>
+
+    <!-- 子面板 3：本地题库缓存 -->
+    <div class="dash-pane" id="dash-pane-cache">
+      <div class="card">
+        <div class="card-hd">
+          <div class="card-title">本地智能题库</div>
+          <span class="pill tabular" id="cacheCountPill">共 0 条</span>
+        </div>
+        <div class="grid-3" style="margin-bottom:10px">
+          <button type="button" class="btn btn-soft btn-sm" style="width:100%" onclick="callNative('exportQuizCache')">导出 JSON</button>
+          <button type="button" class="btn btn-outline btn-sm" style="width:100%" onclick="callNative('importQuizCache')">导入 JSON</button>
+          <button type="button" class="btn btn-danger btn-sm" id="btnClearCache" style="width:100%" onclick="callNative('clearQuizCache')">清空</button>
+        </div>
+        <div class="search-wrap show" style="margin-bottom:10px">
+          <svg class="ic search-ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>
+          </svg>
+          <input class="input" id="inCacheSearch" type="search" aria-label="检索本地题库" placeholder="搜索题干或答案关键词（最多展示前 50 条）…"
+                 autocorrect="off" autocapitalize="none" spellcheck="false" oninput="onCacheSearchInput(this.value)" />
+        </div>
+        <div class="cache-list" id="cacheList"></div>
+      </div>
     </div>
   </section>
 
@@ -877,7 +1045,7 @@
       <div class="set-row">
         <div class="set-main">
           <div class="set-t">全部详细设置</div>
-          <div class="set-s">答题门槛、倍速、AI 答题源、后台保活权限</div>
+          <div class="set-s">AI 备源、挂机护栏、答题策略与检查更新</div>
         </div>
         <button type="button" class="btn btn-soft btn-sm" onclick="openSettingsView()">打开</button>
       </div>
@@ -916,6 +1084,38 @@
       </div>
     </div>
 
+    <!-- 挂机护栏 -->
+    <div class="card">
+      <div class="card-hd"><div class="card-title">挂机护栏</div></div>
+      <div class="set-row">
+        <div class="set-main">
+          <div class="set-t">仅 Wi-Fi 挂机</div>
+          <div class="set-s">断开 Wi-Fi 时自动暂停播放并拦截原生请求，恢复后自动继续</div>
+        </div>
+        <button type="button" role="switch" aria-checked="false" aria-label="仅 Wi-Fi 挂机开关" class="switch" id="swGuardWifi" onclick="toggleGuardWifi()"></button>
+      </div>
+      <div style="padding-top:11px">
+        <div class="field-lbl" style="margin-top:0">低电量自动暂停（充电时豁免）</div>
+        <div class="seg-row tabular" id="guardBatterySegs">
+          <button type="button" class="seg-btn" data-val="0" onclick="setGuardBattery(0)">关闭</button>
+          <button type="button" class="seg-btn" data-val="10" onclick="setGuardBattery(10)">10%</button>
+          <button type="button" class="seg-btn" data-val="15" onclick="setGuardBattery(15)">15%</button>
+          <button type="button" class="seg-btn" data-val="20" onclick="setGuardBattery(20)">20%</button>
+          <button type="button" class="seg-btn" data-val="30" onclick="setGuardBattery(30)">30%</button>
+        </div>
+      </div>
+      <div style="padding-top:12px">
+        <div class="field-lbl" style="margin-top:0">定时自动停止</div>
+        <div class="seg-row tabular" id="guardTimerSegs">
+          <button type="button" class="seg-btn" data-val="0" onclick="setGuardTimer(0)">不限</button>
+          <button type="button" class="seg-btn" data-val="30" onclick="setGuardTimer(30)">30分</button>
+          <button type="button" class="seg-btn" data-val="60" onclick="setGuardTimer(60)">1小时</button>
+          <button type="button" class="seg-btn" data-val="120" onclick="setGuardTimer(120)">2小时</button>
+          <button type="button" class="seg-btn" data-val="180" onclick="setGuardTimer(180)">3小时</button>
+        </div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-hd"><div class="card-title">刷课与答题策略</div></div>
       <div class="set-row">
@@ -925,6 +1125,10 @@
       <div class="set-row">
         <div class="set-main"><div class="set-t">自动提交</div><div class="set-s">达到正确率门槛后自动提交试卷</div></div>
         <button type="button" role="switch" aria-checked="true" aria-label="自动提交开关" class="switch" id="swAutoSubmit" onclick="toggleBool('autoSubmit')"></button>
+      </div>
+      <div class="set-row">
+        <div class="set-main"><div class="set-t">启用本地题库缓存</div><div class="set-s">客观题优先命中本机离线题库，减少重复调用 AI</div></div>
+        <button type="button" role="switch" aria-checked="true" aria-label="本地题库缓存开关" class="switch" id="swQuizCache" onclick="toggleBool('quizCacheEnabled')"></button>
       </div>
       <div class="set-row">
         <div class="set-main"><div class="set-t">自动跳下一节</div><div class="set-s">当前任务点完成后自动进入下一章</div></div>
@@ -954,6 +1158,7 @@
       </div>
     </div>
 
+    <!-- 主 AI 答题源 -->
     <div class="card">
       <div class="card-hd">
         <div class="card-title">AI 答题源（Keystore 加密）</div>
@@ -970,7 +1175,7 @@
       <label class="field-lbl" for="inApiBase">API Base URL（仅限 HTTPS）</label>
       <input class="input" id="inApiBase" type="url" placeholder="https://api.deepseek.com/v1"
              autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="apiBaseErr"
-             onblur="validateApiBase()" />
+             onblur="validateApiBase('inApiBase','apiBaseErr')" />
       <div class="field-err" id="apiBaseErr" role="alert">请填写以 https:// 开头的有效接口地址</div>
       <label class="field-lbl" for="inApiModel">模型名称</label>
       <input class="input" id="inApiModel" type="text" placeholder="deepseek-flash"
@@ -979,20 +1184,72 @@
       <div class="input-group">
         <input class="input" id="inApiKey" type="password" placeholder="输入新的 sk-... 将自动 AES-GCM 加密"
                autocomplete="new-password" autocorrect="off" autocapitalize="none" spellcheck="false" />
-        <button type="button" class="eye-btn" id="btnToggleKey" aria-pressed="false" onclick="toggleKeyMask()">显示</button>
+        <button type="button" class="eye-btn" id="btnToggleKey" aria-pressed="false" onclick="toggleKeyMask('inApiKey','btnToggleKey')">显示</button>
       </div>
-      <div class="grid-2" style="margin-top:12px">
-        <button type="button" class="btn btn-primary" onclick="saveApiConfig()">保存答题源</button>
+      <button type="button" class="btn btn-primary" style="margin-top:12px" onclick="saveApiConfig()">保存答题源</button>
+      <div class="grid-2" style="margin-top:8px">
+        <button type="button" class="btn btn-soft" id="btnTestPrimaryAi" onclick="testAi('primary')">测试连接</button>
         <button type="button" class="btn btn-outline" onclick="clearApiKey()">清除已存 Key</button>
+      </div>
+      <div class="probe-res" id="aiTestResPrimary" role="status" aria-live="polite"></div>
+    </div>
+
+    <!-- 可折叠：备用 AI 源（自动降级） -->
+    <div class="card">
+      <button type="button" class="collapse-hd" id="btnToggleBackupCard" aria-expanded="false" onclick="toggleBackupCard()">
+        <div class="card-title">备用 AI 源（自动降级）</div>
+        <div style="display:flex;align-items:center;gap:7px">
+          <span class="pill" id="backupStatusPill">未启用</span>
+          <svg class="ic" id="backupChevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transition:transform .18s ease">
+            <path d="M6 9l6 6 6-6"/>
+          </svg>
+        </div>
+      </button>
+      <div class="collapse-body" id="backupAiBody">
+        <div class="set-row" style="padding-top:2px">
+          <div class="set-main">
+            <div class="set-t">启用备用源自动降级</div>
+            <div class="set-s">主 AI 超时、限流或服务端异常时自动切换备用源</div>
+          </div>
+          <button type="button" role="switch" aria-checked="false" aria-label="启用备用 AI 源开关" class="switch" id="swBackupApi" onclick="toggleBool('backupApiEnabled')"></button>
+        </div>
+        <label class="field-lbl" for="inBackupBase">备用 API Base URL（仅限 HTTPS）</label>
+        <input class="input" id="inBackupBase" type="url" placeholder="https://api.siliconflow.cn/v1"
+               autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="backupBaseErr"
+               onblur="validateApiBase('inBackupBase','backupBaseErr')" />
+        <div class="field-err" id="backupBaseErr" role="alert">请填写以 https:// 开头的有效接口地址</div>
+        <label class="field-lbl" for="inBackupModel">备用模型名称</label>
+        <input class="input" id="inBackupModel" type="text" placeholder="deepseek-ai/DeepSeek-V3"
+               autocorrect="off" autocapitalize="none" spellcheck="false" />
+        <div class="card-hd" style="margin:10px 0 6px">
+          <label class="field-lbl" for="inBackupKey" style="margin:0">备用 API Key（留空保持原密文不变）</label>
+          <span class="micro-badge" id="backupKeyPill">未配置 Key</span>
+        </div>
+        <div class="input-group">
+          <input class="input" id="inBackupKey" type="password" placeholder="输入备用 sk-... 将自动 AES-GCM 加密"
+                 autocomplete="new-password" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <button type="button" class="eye-btn" id="btnToggleBackupKey" aria-pressed="false" onclick="toggleKeyMask('inBackupKey','btnToggleBackupKey')">显示</button>
+        </div>
+        <button type="button" class="btn btn-primary" style="margin-top:12px" onclick="saveBackupApiConfig()">保存备用源</button>
+        <div class="grid-2" style="margin-top:8px">
+          <button type="button" class="btn btn-soft" id="btnTestBackupAi" onclick="testAi('backup')">测试备用源</button>
+          <button type="button" class="btn btn-outline" onclick="clearBackupApiKey()">清除备源 Key</button>
+        </div>
+        <div class="probe-res" id="aiTestResBackup" role="status" aria-live="polite"></div>
       </div>
     </div>
 
+    <!-- 关于与更新 -->
     <div class="card">
-      <div class="card-hd"><div class="card-title">关于与反馈</div></div>
+      <div class="card-hd">
+        <div class="card-title">关于与更新</div>
+        <button type="button" class="btn btn-soft btn-sm" id="btnCheckUpdate" onclick="checkUpdate()">检查更新</button>
+      </div>
       <div class="kv-list" style="margin-bottom:12px">
-        <div class="kv-row"><span class="kv-k">当前版本</span><span class="kv-v tabular" id="aboutVer">v2.12.4</span></div>
+        <div class="kv-row"><span class="kv-k">当前版本</span><span class="kv-v tabular" id="aboutVer">v3.0.0</span></div>
         <div class="kv-row"><span class="kv-k">自适应引擎</span><span class="kv-v" id="aboutDev">Android</span></div>
       </div>
+      <div class="update-box" id="updateResultBox" role="status" aria-live="polite"></div>
       <div class="grid-2">
         <button type="button" class="btn btn-soft" onclick="callNative('feedback')">GitHub Issues 反馈</button>
         <button type="button" class="btn btn-outline" onclick="callNative('copyLogs')">复制运行日志</button>
@@ -1086,18 +1343,35 @@ const API_PRESETS = {
   'kimi':           { label: 'Kimi',          base: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' }
 };
 
+const QTYPE_LABEL = {
+  single: '单选', multiple: '多选', fill: '填空', judge: '判断', subjective: '主观题'
+};
+
 const TAB_ORDER = ['home', 'fish', 'dash', 'themes'];
 const SUN_SVG = '<svg class="ic" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><circle cx="12" cy="12" r="4.2" fill="currentColor" stroke="none"/><path d="M12 2.8v2.2M12 19v2.2M5.5 5.5l1.5 1.5M17 17l1.5 1.5M2.8 12H5M19 12h2.2M5.5 18.5L7 17M17 7l1.5-1.5"/></svg>';
 const MOON_SVG = '<svg class="ic" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10z"/></svg>';
 const PLAY_SVG = '<svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="7,5 19,12 7,19"/></svg>';
 const STOP_SVG = '<svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>';
+const CHK_NONE_SVG = '<svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4.5"/></svg>';
+const CHK_ALL_SVG = '<svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="18" height="18" rx="5" fill="currentColor"/><path d="M7.5 12.2l3 3 6-6.2" stroke="var(--on-primary)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const CHK_PART_SVG = '<svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="18" height="18" rx="5" fill="currentColor"/><path d="M7.5 12h9" stroke="var(--on-primary)" stroke-width="2.2" stroke-linecap="round"/></svg>';
+const LOCK_SVG = '<svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg>';
+const UP_SVG = '<svg class="ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>';
+const DOWN_SVG = '<svg class="ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>';
+const CHEV_SVG = '<svg class="ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>';
+const TRASH_SVG = '<svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"/></svg>';
 
 let lastMainTab = 'home';
 let currentView = 'home';
 let currentTabIdx = 0;
-let settingsDirtyInputs = false;
+let dashPane = 'overview';
+let dirtyProfile = false;
+let dirtyPrimaryAi = false;
+let dirtyBackupAi = false;
+let backupCardOpen = false;
 let userDarkOverride = null;
 let courseFilterText = '';
+let cacheSearchTimer = null;
 let noticeDismissed = false;
 let logExpanded = false;
 let homeLogExpanded = false;
@@ -1106,6 +1380,7 @@ let welcomeState = 'waiting'; // waiting -> showing -> flying -> done
 let welcomeAutoTimer = null;
 let welcomeFallbackTimer = null;
 let welcomeHintAcked = false;
+let lastUpdateUrl = '';
 
 let state = {
   theme: 'claude',
@@ -1120,7 +1395,7 @@ let state = {
   selectedCourseIdx: -1,
   progress: 0,
   speed: 150,
-  version: '2.12.4',
+  version: '3.0.0',
   device: 'Android Native',
   openDays: 1,
   totalMin: 0,
@@ -1144,7 +1419,28 @@ let state = {
   threshold: 80,
   apiBase: 'https://api.deepseek.com/v1',
   apiModel: 'deepseek-flash',
-  hasApiKey: false
+  hasApiKey: false,
+  backupApiEnabled: false,
+  backupApiBase: '',
+  backupApiModel: '',
+  hasBackupApiKey: false,
+  guardWifiOnly: false,
+  guardMinBattery: 0,
+  guardTimerMinutes: 0,
+  quizCacheEnabled: true,
+  queueProgress: '',
+  guardPauseReason: '',
+  timerRemainingSec: -1,
+  captchaAlert: false,
+  captchaDetail: '',
+  currentCourseKey: '',
+  currentChapterId: '',
+  planSummary: { selectedCourseCount: 0, currentIndex: 0, currentCourseTitle: '' },
+  reviewCount: 0,
+  reviewItems: [],
+  quizCacheCount: 0,
+  quizCacheQuery: '',
+  quizCacheEntries: []
 };
 
 function showUiToast(msg) {
@@ -1167,6 +1463,15 @@ function updateDockSlider(idx) {
   const slider = document.getElementById('dockSlider');
   if (!slider) return;
   slider.style.transform = `translate3d(${idx * 100}%, 0, 0)`;
+}
+
+function fmtTimer(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
 }
 
 function applyTheme() {
@@ -1197,6 +1502,11 @@ function applyTheme() {
     ? 'inset 0 1px 0 rgba(255,255,255,0.10)'
     : 'inset 0 1px 0 rgba(255,255,255,0.72)');
   r.setProperty('--shadow', p.shadow);
+  r.setProperty('--danger', dark ? '#FCA5A5' : '#B91C1C');
+  r.setProperty('--danger-bg', dark ? 'rgba(248,113,113,0.13)' : 'rgba(220,38,38,0.08)');
+  r.setProperty('--danger-stroke', dark ? 'rgba(248,113,113,0.36)' : 'rgba(220,38,38,0.30)');
+  r.setProperty('--ok', dark ? '#86EFAC' : '#166534');
+  r.setProperty('--ok-bg', dark ? 'rgba(74,222,128,0.14)' : 'rgba(22,163,74,0.10)');
 
   const modeBtn = document.getElementById('btnMode');
   if (modeBtn) modeBtn.innerHTML = dark ? MOON_SVG : SUN_SVG;
@@ -1206,7 +1516,7 @@ function applyTheme() {
 
 function renderThemeGrid(dark) {
   const el = document.getElementById('themeGrid');
-  el.innerHTML = Object.keys(PALETTES).map(id => {
+  const html = Object.keys(PALETTES).map(id => {
     const t = PALETTES[id];
     const p = dark ? t.dark : t.light;
     return `<button type="button" class="theme-card ${state.theme===id?'active':''}" onclick="selectTheme('${id}')">
@@ -1219,36 +1529,148 @@ function renderThemeGrid(dark) {
       <div class="theme-tag">${t.tag}</div>
     </button>`;
   }).join('');
+  if (el.dataset.lastHtml !== html) {
+    el.innerHTML = html;
+    el.dataset.lastHtml = html;
+  }
 }
 
 function renderCourses() {
   const box = document.getElementById('courseList');
   const ch = document.getElementById('chapterHint');
   const sw = document.getElementById('courseSearchWrap');
+  const pill = document.getElementById('planCountPill');
   const all = state.courses || [];
+  const planCount = (state.planSummary && state.planSummary.selectedCourseCount) || 0;
+  if (pill) {
+    pill.style.display = planCount > 0 ? 'inline-flex' : 'none';
+    pill.textContent = `已选 ${planCount} 门`;
+  }
   if (sw) sw.classList.toggle('show', all.length >= 5);
+
+  let html = '';
   if (!all.length) {
-    box.innerHTML = `<div class="meta-row" style="margin:0">${state.loggedIn ? '已登录，点右上角「刷新课程」读取课程列表。' : '尚未登录，点右上角「扫码登录」完成学习通登录。'}</div>`;
+    html = `<div class="meta-row" style="margin:0">${state.loggedIn ? '已登录，点右上角「刷新课程」读取课程列表。' : '尚未登录，点右上角「扫码登录」完成学习通登录。'}</div>`;
   } else {
     const q = courseFilterText.trim().toLowerCase();
-    const list = all.map((c, idx) => ({ c, idx })).filter(({ c }) => {
+    const list = all.filter(c => {
       if (!q) return true;
       return String(c.title || '').toLowerCase().includes(q) || String(c.teacher || '').toLowerCase().includes(q);
     });
     if (!list.length) {
-      box.innerHTML = `<div class="meta-row" style="margin:0">没有匹配「${esc(courseFilterText.trim())}」的课程。</div>`;
+      html = `<div class="meta-row" style="margin:0">没有匹配「${esc(courseFilterText.trim())}」的课程。</div>`;
     } else {
-      box.innerHTML = list.map(({ c, idx }) => {
-        const act = idx === state.selectedCourseIdx;
-        return `<button type="button" class="course-item ${act?'active':''}" onclick="pickCourse(${idx})">
-          <div style="min-width:0">
-            <div class="course-name">${esc(c.title || '未命名课程')}</div>
-            ${c.teacher ? `<div class="course-sub">${esc(c.teacher)}</div>` : ''}
+      html = list.map(c => {
+        const key = String(c.courseKey || '');
+        const chkState = c.checkState || (c.selected ? 'all' : 'none');
+        const chkSvg = chkState === 'all' ? CHK_ALL_SVG : (chkState === 'partial' ? CHK_PART_SVG : CHK_NONE_SVG);
+        const ariaChk = chkState === 'all' ? 'true' : (chkState === 'partial' ? 'mixed' : 'false');
+        const isCurrentRunning = !!state.running && state.currentCourseKey && state.currentCourseKey === key;
+
+        let selBadge = '';
+        if (c.selected) {
+          if (c.selectionMode === 'CUSTOM') {
+            selBadge = `<span class="micro-badge tabular">已选 ${Math.max(0, Number(c.selectedCount) || 0)} 节</span>`;
+          } else if (Number(c.selectedCount) >= 0) {
+            selBadge = `<span class="micro-badge tabular">默认全选 (${c.selectedCount})</span>`;
+          } else {
+            selBadge = '<span class="micro-badge">默认全选</span>';
+          }
+        }
+        const runBadge = isCurrentRunning ? '<span class="micro-badge ok"><span class="dot live"></span>运行中</span>' : '';
+        const orderControls = (planCount >= 2 && c.selected)
+          ? `<button type="button" class="order-btn" aria-label="上移课程" data-act="moveCourse" data-key="${esc(key)}" data-delta="-1" ${Number(c.orderIndex) <= 0 ? 'disabled' : ''}>${UP_SVG}</button>`
+            + `<button type="button" class="order-btn" aria-label="下移课程" data-act="moveCourse" data-key="${esc(key)}" data-delta="1" ${Number(c.orderIndex) >= planCount - 1 ? 'disabled' : ''}>${DOWN_SVG}</button>`
+          : '';
+
+        let drawerHtml = '';
+        if (c.expanded) {
+          const chapters = Array.isArray(c.chapters) ? c.chapters : [];
+          let chBody = '';
+          if (c.loadingChapters) {
+            chBody = '<div class="meta-row" style="margin:4px 2px">正在读取章节列表…</div>';
+          } else if (!c.chaptersLoaded) {
+            chBody = '<div class="meta-row" style="margin:4px 2px">章节尚未加载，请稍候或收起后重试。</div>';
+          } else if (!chapters.length) {
+            chBody = '<div class="meta-row" style="margin:4px 2px">未读到章节记录。</div>';
+          } else {
+            chBody = `<div class="chapter-list" data-scroll-key="${esc(key)}">` + chapters.map(chItem => {
+              const cid = String(chItem.id || '');
+              const title = chItem.title || ('章节 ' + cid);
+              const isCurCh = isCurrentRunning && state.currentChapterId && state.currentChapterId === cid;
+              if (chItem.unlock) {
+                return `<div class="ch-row locked" aria-disabled="true">
+                  <span style="color:var(--muted);flex-shrink:0">${LOCK_SVG}</span>
+                  <span class="ch-title">${esc(title)}</span>
+                  <span class="micro-badge muted">未解锁</span>
+                </div>`;
+              }
+              return `<button type="button" class="ch-row ${chItem.selected ? 'selected' : ''}" data-act="toggleChapter" data-key="${esc(key)}" data-cid="${esc(cid)}">
+                <span style="color:${chItem.selected ? 'var(--accent)' : 'var(--muted)'};flex-shrink:0">${chItem.selected ? CHK_ALL_SVG : CHK_NONE_SVG}</span>
+                <span class="ch-title">${esc(title)}</span>
+                ${isCurCh ? '<span class="micro-badge ok">学习中</span>' : ''}
+                ${chItem.finished ? '<span class="micro-badge muted">已完成</span>' : ''}
+              </button>`;
+            }).join('') + '</div>';
+          }
+
+          const unlockOn = !!c.sequentialUnlock;
+          drawerHtml = `<div class="chapter-drawer">
+            <div class="chapter-toolbar">
+              <div class="chapter-toolbar-left">
+                <button type="button" class="btn btn-soft btn-xs" data-act="selectAllPending" data-key="${esc(key)}">全选未完成</button>
+                <button type="button" class="btn btn-outline btn-xs" data-act="clearCourse" data-key="${esc(key)}">取消全选</button>
+              </div>
+              <span class="tabular" style="font-size:11px;color:var(--muted)">${c.chaptersLoaded ? `共 ${chapters.length} 节` : ''}</span>
+            </div>
+            <div class="unlock-row ${c.hasLockedChapters ? 'highlight' : ''}">
+              <div style="min-width:0">
+                <div class="unlock-title">闯关自动解锁</div>
+                <div class="unlock-sub">${c.hasLockedChapters ? '检测到未解锁章节，开启后完成当前节自动刷新并解锁下一节' : '适用于需按顺序完成前置任务的闯关模式课程'}</div>
+              </div>
+              <button type="button" role="switch" aria-checked="${unlockOn ? 'true' : 'false'}" aria-label="闯关自动解锁开关"
+                      class="switch switch-sm ${unlockOn ? 'on' : ''}" data-act="toggleUnlock" data-key="${esc(key)}" data-on="${unlockOn ? '1' : '0'}"></button>
+            </div>
+            ${chBody}
+          </div>`;
+        }
+
+        return `<div class="tree-card ${c.selected ? 'selected' : ''}">
+          <div class="tree-course-row">
+            <button type="button" class="chk-btn ${chkState !== 'none' ? 'checked' : ''}" role="checkbox" aria-checked="${ariaChk}" aria-label="勾选课程"
+                    data-act="toggleCourse" data-key="${esc(key)}">${chkSvg}</button>
+            <div class="tree-info" data-act="expandCourse" data-key="${esc(key)}">
+              <div class="course-name">${esc(c.title || '未命名课程')}</div>
+              <div class="course-meta-line">
+                ${c.teacher ? `<span class="course-sub">${esc(c.teacher)}</span>` : ''}
+                ${selBadge}${runBadge}
+              </div>
+            </div>
+            <div class="tree-ctrls">
+              ${orderControls}
+              <button type="button" class="expand-btn ${c.expanded ? 'open' : ''}" aria-expanded="${c.expanded ? 'true' : 'false'}"
+                      data-act="expandCourse" data-key="${esc(key)}">
+                <span>${c.expanded ? '收起' : '展开'}</span>${CHEV_SVG}
+              </button>
+            </div>
           </div>
-          <span class="pill">${act ? '已选' : '选择'}</span>
-        </button>`;
+          ${drawerHtml}
+        </div>`;
       }).join('');
     }
+  }
+
+  if (box.dataset.lastHtml !== html) {
+    const savedScroll = {};
+    box.querySelectorAll('.chapter-list[data-scroll-key]').forEach(el => {
+      savedScroll[el.dataset.scrollKey] = el.scrollTop;
+    });
+    box.innerHTML = html;
+    box.dataset.lastHtml = html;
+    box.querySelectorAll('.chapter-list[data-scroll-key]').forEach(el => {
+      const top = savedScroll[el.dataset.scrollKey];
+      if (top) el.scrollTop = top;
+    });
   }
   if (state.chapterHint) {
     ch.style.display = 'block';
@@ -1258,12 +1680,34 @@ function renderCourses() {
   }
 }
 
+document.getElementById('courseList').addEventListener('click', (e) => {
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  const act = el.dataset.act;
+  const key = el.dataset.key || '';
+  if (!key) return;
+  if (act === 'toggleCourse') {
+    callNative('toggleCourseSelect', key);
+  } else if (act === 'expandCourse') {
+    callNative('expandCourse', key);
+  } else if (act === 'moveCourse') {
+    callNative('moveCourseOrder', JSON.stringify({ courseKey: key, delta: Number(el.dataset.delta || 0) }));
+  } else if (act === 'selectAllPending') {
+    callNative('selectAllPendingChapters', key);
+  } else if (act === 'clearCourse') {
+    callNative('clearCourseChapters', key);
+  } else if (act === 'toggleUnlock') {
+    callNative('toggleSequentialUnlock', JSON.stringify({ courseKey: key, enabled: el.dataset.on !== '1' }));
+  } else if (act === 'toggleChapter') {
+    callNative('toggleChapterSelect', JSON.stringify({ courseKey: key, chapterId: el.dataset.cid || '' }));
+  }
+});
+
 function renderHomeLiveLog() {
   const shell = document.getElementById('homeLiveLogShell');
   const box = document.getElementById('homeLiveLogBox');
   if (!shell || !box) return;
-  const open = !!state.running;
-  shell.classList.toggle('open', open);
+  shell.classList.toggle('open', !!state.running);
   const raw = String(state.logs || '').trim();
   const lines = raw ? raw.split(/\r?\n/).filter(Boolean) : [];
   const viewText = lines.length
@@ -1275,6 +1719,139 @@ function renderHomeLiveLog() {
   }
 }
 
+function switchDashPane(name) {
+  dashPane = name;
+  document.querySelectorAll('.dash-seg-btn').forEach(b => {
+    const active = b.dataset.pane === name;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('.dash-pane').forEach(p => {
+    p.classList.toggle('active', p.id === 'dash-pane-' + name);
+  });
+}
+
+function renderReviewTab() {
+  const count = Number(state.reviewCount || 0);
+  const items = Array.isArray(state.reviewItems) ? state.reviewItems : [];
+  document.getElementById('tabReviewBtn').textContent = `待复核 (${count})`;
+  document.getElementById('reviewCountPill').textContent = `${count} 条`;
+  const clrBtn = document.getElementById('btnClearReview');
+  if (clrBtn) clrBtn.disabled = count === 0;
+
+  const box = document.getElementById('reviewList');
+  let html = '';
+  if (!items.length) {
+    html = '<div class="meta-row" style="margin:2px 0">暂无待复核题目，自动答题遇到低置信度或主观题时会自动记录在这里。</div>';
+  } else {
+    html = items.map((it, idx) => {
+      const tLbl = QTYPE_LABEL[it.type] || (it.type || '题目');
+      const loc = [it.courseTitle, it.chapterTitle].filter(Boolean).join(' · ') || '学习测验';
+      const opts = Array.isArray(it.options) && it.options.length
+        ? '<div class="q-opts">' + it.options.map(op => `<div>${esc(op)}</div>`).join('') + '</div>'
+        : '';
+      const confPct = Math.round(Math.max(0, Math.min(1, Number(it.confidence) || 0)) * 100);
+      return `<div class="review-card">
+        <div class="q-meta">
+          <span class="micro-badge">${esc(tLbl)}</span>
+          ${it.reason ? `<span class="micro-badge muted">${esc(it.reason)}</span>` : ''}
+          <span class="q-loc">${esc(loc)}</span>
+        </div>
+        <div class="q-stem">${esc(it.stem || '')}</div>
+        ${opts}
+        <div class="ai-ans-box">
+          <div class="ai-ans-lbl tabular">AI 参考答案 · 置信度 ${confPct}%</div>
+          <div>${esc(it.aiAnswer || '暂无参考答案')}</div>
+        </div>
+        <div class="q-actions">
+          <button type="button" class="btn btn-outline btn-xs" data-ract="copy" data-idx="${idx}">复制答案</button>
+          <button type="button" class="btn btn-soft btn-xs" data-ract="resolve" data-id="${esc(it.id || '')}">已处理</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+  if (box.dataset.lastHtml !== html) {
+    box.innerHTML = html;
+    box.dataset.lastHtml = html;
+  }
+}
+
+document.getElementById('reviewList').addEventListener('click', (e) => {
+  const el = e.target.closest('[data-ract]');
+  if (!el) return;
+  const act = el.dataset.ract;
+  if (act === 'copy') {
+    const idx = Number(el.dataset.idx);
+    const it = (state.reviewItems || [])[idx];
+    if (it) {
+      const text = it.aiAnswer || '';
+      if (window.WhaleUi && window.__uiToken) {
+        callNative('copyText', JSON.stringify({ label: '参考答案', text }));
+      } else {
+        showUiToast('已复制参考答案');
+      }
+    }
+  } else if (act === 'resolve') {
+    const id = el.dataset.id || '';
+    if (id) callNative('resolveReview', id);
+  }
+});
+
+function renderCacheTab() {
+  const total = Number(state.quizCacheCount || 0);
+  const entries = Array.isArray(state.quizCacheEntries) ? state.quizCacheEntries : [];
+  document.getElementById('tabCacheBtn').textContent = `本地题库 (${total})`;
+  document.getElementById('cacheCountPill').textContent = `共 ${total} 条`;
+  const clrCacheBtn = document.getElementById('btnClearCache');
+  if (clrCacheBtn) clrCacheBtn.disabled = total === 0;
+  const searchInp = document.getElementById('inCacheSearch');
+  if (searchInp && document.activeElement !== searchInp && typeof state.quizCacheQuery === 'string') {
+    if (searchInp.value !== state.quizCacheQuery) searchInp.value = state.quizCacheQuery;
+  }
+
+  const box = document.getElementById('cacheList');
+  let html = '';
+  if (!entries.length) {
+    html = `<div class="meta-row" style="margin:2px 0">${total > 0 ? '未找到匹配当前关键词的缓存题目。' : '本地题库为空，开启缓存后自动答过的客观题会保存在这里，也支持导入 JSON 题库。'}</div>`;
+  } else {
+    html = entries.map(e => {
+      const tLbl = QTYPE_LABEL[e.type] || (e.type || '客观题');
+      const confPct = Math.round(Math.max(0, Math.min(1, Number(e.confidence) || 0)) * 100);
+      const ansText = Array.isArray(e.answer) ? e.answer.join(' / ') : String(e.answer || '');
+      return `<div class="cache-card">
+        <div class="cache-head">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="micro-badge">${esc(tLbl)}</span>
+            <span class="micro-badge muted tabular">命中 ${Number(e.hits || 0)} 次 · ${confPct}%</span>
+          </div>
+          <button type="button" class="del-btn" aria-label="删除缓存条目" data-cact="delete" data-fp="${esc(e.fp || '')}">${TRASH_SVG}</button>
+        </div>
+        <div class="q-stem" style="margin-bottom:6px">${esc(e.stem || '')}</div>
+        <div class="cache-ans">${esc(ansText)}</div>
+      </div>`;
+    }).join('');
+  }
+  if (box.dataset.lastHtml !== html) {
+    box.innerHTML = html;
+    box.dataset.lastHtml = html;
+  }
+}
+
+document.getElementById('cacheList').addEventListener('click', (e) => {
+  const el = e.target.closest('[data-cact="delete"]');
+  if (!el) return;
+  const fp = el.dataset.fp || '';
+  if (fp) callNative('deleteQuizCache', fp);
+});
+
+function onCacheSearchInput(val) {
+  state.quizCacheQuery = String(val || '');
+  if (cacheSearchTimer) clearTimeout(cacheSearchTimer);
+  cacheSearchTimer = setTimeout(() => {
+    callNative('searchQuizCache', state.quizCacheQuery);
+  }, 220);
+}
+
 function renderDashboard() {
   const h = Math.floor((state.totalMin || 0) / 60);
   const m = (state.totalMin || 0) % 60;
@@ -1284,7 +1861,7 @@ function renderDashboard() {
   const arr = (state.weekMin && state.weekMin.length === 7) ? state.weekMin : [0,0,0,0,0,0,0];
   const maxV = Math.max(10, ...arr);
   const labels = ['前6','前5','前4','前3','前2','昨','今'];
-  document.getElementById('weekChart').innerHTML = arr.map((v, i) => {
+  const chartHtml = arr.map((v, i) => {
     const pct = Math.max(6, Math.round((v / maxV) * 100));
     return `<div class="bar-col">
       <div class="bar-val tabular">${v > 0 ? v + 'm' : ''}</div>
@@ -1292,15 +1869,22 @@ function renderDashboard() {
       <div class="bar-lbl">${labels[i]}</div>
     </div>`;
   }).join('');
+  const chartEl = document.getElementById('weekChart');
+  if (chartEl.dataset.lastHtml !== chartHtml) {
+    chartEl.innerHTML = chartHtml;
+    chartEl.dataset.lastHtml = chartHtml;
+  }
 
   const rows = [
     ['后台服务', state.running ? '运行中' : '已停止'],
     ['登录会话', state.loggedIn ? '已登录（学习通本机会话）' : '未登录'],
-    ['累计看课', `${h} 小时 ${m} 分`],
-    ['累计打开', `${state.openDays} 天`],
+    ['队列进度', state.queueProgress || ((state.planSummary && state.planSummary.selectedCourseCount > 0) ? `待开始（共 ${state.planSummary.selectedCourseCount} 门）` : '未勾选队列')],
+    ['护栏状态', state.guardPauseReason || (state.guardWifiOnly || state.guardMinBattery > 0 || state.guardTimerMinutes > 0 ? '护栏守护中' : '未启用')],
+    ['定时剩余', Number(state.timerRemainingSec) >= 0 ? fmtTimer(state.timerRemainingSec) : '不限'],
     ['当前课程', state.courseTitle || '暂未选择'],
     ['当前章节', state.chapterTitle || '待命'],
     ['视频倍速', (state.speed / 100).toFixed(2).replace(/\.00$/, '.0') + 'x'],
+    ['累计看课', `${h} 小时 ${m} 分 · 打开 ${state.openDays} 天`],
     ['运行环境', state.device || 'Android']
   ];
   document.getElementById('dashKv').innerHTML = rows.map(([k, v]) =>
@@ -1312,6 +1896,8 @@ function renderDashboard() {
     logEl.textContent = nextLog;
     logEl.scrollTop = logEl.scrollHeight;
   }
+  renderReviewTab();
+  renderCacheTab();
 }
 
 function renderFish() {
@@ -1335,7 +1921,11 @@ function renderFish() {
     const todayCls = d === today ? ' today' : '';
     html += `<div class="hm-cell ${cls}${todayCls}">${d}</div>`;
   }
-  document.getElementById('heatmap').innerHTML = html;
+  const hmEl = document.getElementById('heatmap');
+  if (hmEl.dataset.lastHtml !== html) {
+    hmEl.innerHTML = html;
+    hmEl.dataset.lastHtml = html;
+  }
 }
 
 function renderSettings() {
@@ -1345,30 +1935,85 @@ function renderSettings() {
   document.getElementById('permBatterySub').textContent = state.batteryOk ? '已加入白名单' : '未忽略（建议忽略电池优化）';
   setSwitchState('swAutoQuiz', !!state.autoQuiz);
   setSwitchState('swAutoSubmit', !!state.autoSubmit);
+  setSwitchState('swQuizCache', state.quizCacheEnabled !== false);
   setSwitchState('swAutoJump', !!state.autoJump);
   setSwitchState('swHaptics', !!state.haptics);
+  setSwitchState('swGuardWifi', !!state.guardWifiOnly);
+  setSwitchState('swBackupApi', !!state.backupApiEnabled);
+
   document.getElementById('thrValPill').textContent = state.threshold + '%';
   document.getElementById('rngThreshold').value = state.threshold;
   document.querySelectorAll('#speedSegs .seg-btn').forEach(b => {
     b.classList.toggle('active', Number(b.dataset.sp) === Number(state.speed));
   });
+  document.querySelectorAll('#guardBatterySegs .seg-btn').forEach(b => {
+    b.classList.toggle('active', Number(b.dataset.val) === Number(state.guardMinBattery || 0));
+  });
+  document.querySelectorAll('#guardTimerSegs .seg-btn').forEach(b => {
+    b.classList.toggle('active', Number(b.dataset.val) === Number(state.guardTimerMinutes || 0));
+  });
+
   document.getElementById('keyStatusPill').textContent = state.hasApiKey ? '已加密保存' : '未配置 Key';
+  document.getElementById('backupStatusPill').textContent = state.backupApiEnabled ? '已启用' : '未启用';
+  document.getElementById('backupKeyPill').textContent = state.hasBackupApiKey ? '已加密保存' : '未配置 Key';
   document.getElementById('aboutVer').textContent = 'v' + state.version;
   document.getElementById('aboutDev').textContent = state.device || 'Android';
 
-  if (!settingsDirtyInputs) {
-    document.getElementById('inUserName').value = state.userName || '';
-    document.getElementById('inApiBase').value = state.apiBase || 'https://api.deepseek.com/v1';
-    document.getElementById('inApiModel').value = state.apiModel || 'deepseek-flash';
+  const setIfIdle = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && document.activeElement !== el) el.value = val;
+  };
+  if (!dirtyProfile) {
+    setIfIdle('inUserName', state.userName || '');
+  }
+  if (!dirtyPrimaryAi) {
+    setIfIdle('inApiBase', state.apiBase || 'https://api.deepseek.com/v1');
+    setIfIdle('inApiModel', state.apiModel || 'deepseek-flash');
     syncPresetHighlight();
+  }
+  if (!dirtyBackupAi) {
+    setIfIdle('inBackupBase', state.backupApiBase || '');
+    setIfIdle('inBackupModel', state.backupApiModel || '');
   }
 }
 
 function renderAll() {
   document.getElementById('verSub').textContent = 'v' + state.version;
-  document.getElementById('runLabel').textContent = state.running ? '刷课运行中' : '待命中';
-  document.getElementById('runDot').className = 'dot' + (state.running ? ' live pulse' : '');
+  document.getElementById('runLabel').textContent = state.running
+    ? (state.guardPauseReason ? '护栏暂停' : '刷课运行中')
+    : '待命中';
+  document.getElementById('runDot').className = 'dot' + (state.running && !state.guardPauseReason ? ' live pulse' : '');
   document.getElementById('courseMeta').textContent = state.course;
+
+  // 安全验证告警横幅
+  const capBanner = document.getElementById('captchaBanner');
+  if (capBanner) {
+    capBanner.classList.toggle('show', !!state.captchaAlert);
+    const det = document.getElementById('captchaDetailText');
+    if (det) {
+      det.textContent = state.captchaDetail
+        ? state.captchaDetail + ' · 请重新登录或在学习通完成验证后再继续。'
+        : '请重新扫码登录学习通或在客户端完成安全验证后，再重新点击「开始刷课」。';
+    }
+  }
+
+  // 引擎状态标签：队列进度 / 护栏暂停 / 定时剩余
+  const tagsEl = document.getElementById('engineTags');
+  if (tagsEl) {
+    const tags = [];
+    if (state.queueProgress) tags.push(`<span class="pill tabular">${esc(state.queueProgress)}</span>`);
+    if (state.guardPauseReason) tags.push(`<span class="pill pill-warn">${esc(state.guardPauseReason)}</span>`);
+    if (Number(state.timerRemainingSec) >= 0) {
+      tags.push(`<span class="pill pill-muted tabular">定时剩余 ${fmtTimer(state.timerRemainingSec)}</span>`);
+    }
+    tagsEl.style.display = tags.length ? 'flex' : 'none';
+    const tagsHtml = tags.join('');
+    if (tagsEl.dataset.lastHtml !== tagsHtml) {
+      tagsEl.innerHTML = tagsHtml;
+      tagsEl.dataset.lastHtml = tagsHtml;
+    }
+  }
+
   const pct = Math.max(0, Math.min(100, Number(state.progress) || 0));
   document.getElementById('progBar').style.width = pct + '%';
   const speedText = (state.speed / 100).toFixed(2).replace(/\.00$/, '.0') + 'x';
@@ -1385,6 +2030,12 @@ function renderAll() {
   btn.innerHTML = (state.running ? STOP_SVG : PLAY_SVG) + `<span>${state.running ? '停止刷课' : '开始刷课'}</span>`;
   btn.className = 'btn ' + (state.running ? 'btn-soft' : 'btn-primary');
   document.getElementById('speedTag').textContent = speedText + ' 倍速';
+  const dashSub = document.getElementById('quickDashSub');
+  if (dashSub) {
+    const rv = Number(state.reviewCount || 0);
+    const qc = Number(state.quizCacheCount || 0);
+    dashSub.textContent = rv > 0 ? `待复核 ${rv} 题 · 题库 ${qc} 条` : `趋势 / 复核 / 题库 ${qc} 条`;
+  }
 
   renderHomeLiveLog();
   renderCourses();
@@ -1421,7 +2072,9 @@ function switchTab(id) {
 
 function openSettingsView() {
   currentView = 'settings';
-  settingsDirtyInputs = false;
+  dirtyProfile = false;
+  dirtyPrimaryAi = false;
+  dirtyBackupAi = false;
   renderSettings();
   document.getElementById('mainTopbar').style.display = 'none';
   document.getElementById('settingsTopbar').style.display = 'flex';
@@ -1434,7 +2087,9 @@ function openSettingsView() {
 }
 
 function closeSettingsView() {
-  settingsDirtyInputs = false;
+  dirtyProfile = false;
+  dirtyPrimaryAi = false;
+  dirtyBackupAi = false;
   switchTab(lastMainTab || 'home');
 }
 
@@ -1442,6 +2097,18 @@ window.__whaleHandleBack = function() {
   if (currentView === 'settings') { closeSettingsView(); return 'handled'; }
   if (currentView !== 'home') { switchTab('home'); return 'handled'; }
   return 'exit';
+};
+
+window.__whaleFocusCaptcha = function() {
+  if (currentView !== 'home') switchTab('home');
+  const el = document.getElementById('captchaBanner');
+  if (el) {
+    el.classList.add('show');
+    el.classList.remove('flash');
+    void el.offsetWidth;
+    el.classList.add('flash');
+    window.scrollTo(0, 0);
+  }
 };
 
 function dismissNotice() {
@@ -1468,6 +2135,13 @@ function toggleLogExpand() {
   if (box) box.classList.toggle('expanded', logExpanded);
   if (btn) btn.textContent = logExpanded ? '收起' : '展开';
 }
+function toggleBackupCard() {
+  backupCardOpen = !backupCardOpen;
+  document.getElementById('backupAiBody').classList.toggle('open', backupCardOpen);
+  document.getElementById('btnToggleBackupCard').setAttribute('aria-expanded', backupCardOpen ? 'true' : 'false');
+  document.getElementById('backupChevron').style.transform = backupCardOpen ? 'rotate(180deg)' : 'rotate(0deg)';
+}
+
 function syncPresetHighlight() {
   const curBase = document.getElementById('inApiBase').value.trim().replace(/\/+$/, '');
   const curModel = document.getElementById('inApiModel').value.trim();
@@ -1481,23 +2155,23 @@ function applyApiPreset(id) {
   if (!p) return;
   document.getElementById('inApiBase').value = p.base;
   document.getElementById('inApiModel').value = p.model;
-  settingsDirtyInputs = true;
-  validateApiBase();
+  dirtyPrimaryAi = true;
+  validateApiBase('inApiBase', 'apiBaseErr');
   syncPresetHighlight();
   showUiToast('已填充 ' + p.label + ' 预设，点「保存答题源」生效');
 }
-function validateApiBase() {
-  const inp = document.getElementById('inApiBase');
-  const err = document.getElementById('apiBaseErr');
+function validateApiBase(inputId, errId) {
+  const inp = document.getElementById(inputId || 'inApiBase');
+  const err = document.getElementById(errId || 'apiBaseErr');
   const v = inp.value.trim();
   const ok = !v || /^https:\/\/[^\s/$.?#].[^\s]*$/i.test(v);
   inp.setAttribute('aria-invalid', ok ? 'false' : 'true');
   if (err) err.classList.toggle('show', !ok);
   return ok;
 }
-function toggleKeyMask() {
-  const inp = document.getElementById('inApiKey');
-  const btn = document.getElementById('btnToggleKey');
+function toggleKeyMask(inputId, btnId) {
+  const inp = document.getElementById(inputId || 'inApiKey');
+  const btn = document.getElementById(btnId || 'btnToggleKey');
   const showing = inp.type === 'text';
   inp.type = showing ? 'password' : 'text';
   btn.textContent = showing ? '显示' : '隐藏';
@@ -1525,15 +2199,27 @@ function onStartStop() {
     renderAll();
   }
 }
-function pickCourse(idx) {
-  state.selectedCourseIdx = idx;
-  renderCourses();
-  callNative('selectCourse', String(idx));
-}
 function toggleBool(key) {
   state[key] = !state[key];
   renderSettings();
   callNative('setBool', JSON.stringify({ key, value: state[key] }));
+}
+function toggleGuardWifi() {
+  state.guardWifiOnly = !state.guardWifiOnly;
+  renderSettings();
+  callNative('setGuard', JSON.stringify({ wifiOnly: state.guardWifiOnly }));
+}
+function setGuardBattery(val) {
+  state.guardMinBattery = Number(val);
+  renderSettings();
+  callNative('setGuard', JSON.stringify({ minBattery: state.guardMinBattery }));
+  showUiToast(state.guardMinBattery > 0 ? `低电量暂停门槛已设为 ${state.guardMinBattery}%` : '已关闭低电量暂停');
+}
+function setGuardTimer(val) {
+  state.guardTimerMinutes = Number(val);
+  renderSettings();
+  callNative('setGuard', JSON.stringify({ timerMinutes: state.guardTimerMinutes }));
+  showUiToast(state.guardTimerMinutes > 0 ? `定时自动停止已设为 ${state.guardTimerMinutes} 分钟` : '已关闭定时停止');
 }
 function onThresholdInput(v) {
   state.threshold = Number(v);
@@ -1552,12 +2238,12 @@ function setSpeed(sp) {
 function saveUserName() {
   const val = document.getElementById('inUserName').value.trim();
   state.userName = val;
-  settingsDirtyInputs = false;
+  dirtyProfile = false;
   renderSettings();
   callNative('saveUserName', val);
 }
 function saveApiConfig() {
-  if (!validateApiBase()) {
+  if (!validateApiBase('inApiBase', 'apiBaseErr')) {
     document.getElementById('inApiBase').focus();
     return;
   }
@@ -1570,23 +2256,126 @@ function saveApiConfig() {
   document.getElementById('inApiKey').type = 'password';
   document.getElementById('btnToggleKey').textContent = '显示';
   document.getElementById('btnToggleKey').setAttribute('aria-pressed', 'false');
-  settingsDirtyInputs = false;
+  dirtyPrimaryAi = false;
   callNative('saveApi', JSON.stringify(payload));
 }
 function clearApiKey() {
   document.getElementById('inApiKey').value = '';
   callNative('clearApiKey', '');
 }
+function saveBackupApiConfig() {
+  if (!validateApiBase('inBackupBase', 'backupBaseErr')) {
+    document.getElementById('inBackupBase').focus();
+    return;
+  }
+  const payload = {
+    enabled: !!state.backupApiEnabled,
+    base: document.getElementById('inBackupBase').value.trim(),
+    model: document.getElementById('inBackupModel').value.trim(),
+    key: document.getElementById('inBackupKey').value.trim()
+  };
+  document.getElementById('inBackupKey').value = '';
+  document.getElementById('inBackupKey').type = 'password';
+  document.getElementById('btnToggleBackupKey').textContent = '显示';
+  document.getElementById('btnToggleBackupKey').setAttribute('aria-pressed', 'false');
+  dirtyBackupAi = false;
+  callNative('saveBackupApi', JSON.stringify(payload));
+}
+function clearBackupApiKey() {
+  document.getElementById('inBackupKey').value = '';
+  callNative('clearBackupApiKey', '');
+}
 
-['inUserName','inApiBase','inApiModel','inApiKey'].forEach(id => {
-  document.getElementById(id).addEventListener('input', () => {
-    settingsDirtyInputs = true;
+function testAi(slot) {
+  const isBackup = slot === 'backup';
+  const baseEl = document.getElementById(isBackup ? 'inBackupBase' : 'inApiBase');
+  const modelEl = document.getElementById(isBackup ? 'inBackupModel' : 'inApiModel');
+  const keyEl = document.getElementById(isBackup ? 'inBackupKey' : 'inApiKey');
+  const resEl = document.getElementById(isBackup ? 'aiTestResBackup' : 'aiTestResPrimary');
+  const btnEl = document.getElementById(isBackup ? 'btnTestBackupAi' : 'btnTestPrimaryAi');
+  if (!validateApiBase(isBackup ? 'inBackupBase' : 'inApiBase', isBackup ? 'backupBaseErr' : 'apiBaseErr')) {
+    baseEl.focus();
+    return;
+  }
+  if (btnEl) btnEl.disabled = true;
+  if (resEl) {
+    resEl.className = 'probe-res show';
+    resEl.textContent = '正在探测接口连通性…';
+  }
+  callNative('testAi', JSON.stringify({
+    slot: isBackup ? 'backup' : 'primary',
+    base: baseEl.value.trim(),
+    model: modelEl.value.trim(),
+    key: keyEl.value.trim()
+  }));
+}
+
+window.__whaleAiTestResult = function(res) {
+  if (!res) return;
+  const isBackup = res.slot === 'backup';
+  const resEl = document.getElementById(isBackup ? 'aiTestResBackup' : 'aiTestResPrimary');
+  const btnEl = document.getElementById(isBackup ? 'btnTestBackupAi' : 'btnTestPrimaryAi');
+  if (btnEl) btnEl.disabled = false;
+  if (resEl) {
+    resEl.className = 'probe-res show ' + (res.ok ? 'ok' : 'err');
+    const msTxt = res.latencyMs ? ` · ${res.latencyMs}ms` : '';
+    resEl.textContent = (res.message || (res.ok ? '连接成功' : '连接失败')) + (res.ok ? '' : msTxt);
+  }
+};
+
+function checkUpdate() {
+  const btn = document.getElementById('btnCheckUpdate');
+  const box = document.getElementById('updateResultBox');
+  if (btn) btn.disabled = true;
+  if (box) {
+    box.className = 'update-box show';
+    box.innerHTML = '正在检查 GitHub Releases 最新版本…';
+  }
+  callNative('checkUpdate', '');
+}
+
+window.__whaleUpdateResult = function(res) {
+  const btn = document.getElementById('btnCheckUpdate');
+  const box = document.getElementById('updateResultBox');
+  if (btn) btn.disabled = false;
+  if (!box || !res) return;
+  box.className = 'update-box show';
+  if (!res.ok) {
+    box.innerHTML = `<div style="font-weight:700;color:var(--danger)">检查更新失败</div><div style="margin-top:4px">${esc(res.error || '请稍后重试')}</div>`;
+    return;
+  }
+  if (!res.hasUpdate) {
+    box.innerHTML = `<div style="font-weight:700;color:var(--ok)">当前已是最新版本（v${esc(res.currentVersion || state.version)}）</div>`;
+    return;
+  }
+  lastUpdateUrl = String(res.downloadUrl || '');
+  box.innerHTML = `<div style="font-weight:800;color:var(--navy)">发现新版本：${esc(res.latestVersion || res.title || '')}</div>
+    ${res.notes ? `<div class="update-notes">${esc(res.notes)}</div>` : ''}
+    <button type="button" class="btn btn-primary btn-sm" onclick="openUpdateUrl()">前往下载</button>`;
+};
+
+function openUpdateUrl() {
+  if (lastUpdateUrl) callNative('openExternalUrl', lastUpdateUrl);
+}
+
+['inUserName','inApiBase','inApiModel','inApiKey','inBackupBase','inBackupModel','inBackupKey'].forEach(id => {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener('input', () => {
+    if (id === 'inUserName') {
+      dirtyProfile = true;
+    } else if (id === 'inApiBase' || id === 'inApiModel' || id === 'inApiKey') {
+      dirtyPrimaryAi = true;
+    } else {
+      dirtyBackupAi = true;
+    }
     if (id === 'inApiBase') {
-      const inp = document.getElementById('inApiBase');
-      if (inp.getAttribute('aria-invalid') === 'true') validateApiBase();
+      if (el.getAttribute('aria-invalid') === 'true') validateApiBase('inApiBase', 'apiBaseErr');
       syncPresetHighlight();
     } else if (id === 'inApiModel') {
       syncPresetHighlight();
+    } else if (id === 'inBackupBase') {
+      if (el.getAttribute('aria-invalid') === 'true') validateApiBase('inBackupBase', 'backupBaseErr');
     }
   });
 });

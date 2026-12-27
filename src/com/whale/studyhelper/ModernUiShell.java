@@ -19,8 +19,10 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -44,6 +46,8 @@ final class ModernUiShell {
     private final WebView webView;
     private boolean pageReady = false;
     private String pendingSyncJson = null;
+    private final List<String> pendingEvalJs = new ArrayList<String>();
+    private static final int MAX_PENDING_EVAL = 16;
 
     ModernUiShell(Activity activity, Listener listener) {
         this.activity = activity;
@@ -139,9 +143,18 @@ final class ModernUiShell {
                 pageReady = true;
                 view.evaluateJavascript("window.__uiToken=" + JSONObject.quote(bridgeToken) + ";", null);
                 if (pendingSyncJson != null) {
-                    String js = "window.__whaleSync && window.__whaleSync(" + pendingSyncJson + ");";
+                    String js = "window.__whaleSync && window.__whaleSync(" + escapeJsLineSeparators(pendingSyncJson) + ");";
                     pendingSyncJson = null;
                     view.evaluateJavascript(js, null);
+                }
+                if (!pendingEvalJs.isEmpty()) {
+                    List<String> queued = new ArrayList<String>(pendingEvalJs);
+                    pendingEvalJs.clear();
+                    for (String js : queued) {
+                        try {
+                            view.evaluateJavascript(js, null);
+                        } catch (Throwable ignored) {}
+                    }
                 }
             }
 
@@ -151,7 +164,6 @@ final class ModernUiShell {
                     String desc = (Build.VERSION.SDK_INT >= 23 && error != null && error.getDescription() != null)
                             ? error.getDescription().toString() : "unknown";
                     StudyState.log("现代 UI 加载失败，自动切回经典界面：" + desc);
-                    if (listener != null) listener.onAction("showNative", "");
                 }
             }
         });
@@ -182,14 +194,44 @@ final class ModernUiShell {
         }
     }
 
+    private static String escapeJsLineSeparators(String s) {
+        if (s == null || (s.indexOf('\u2028') < 0 && s.indexOf('\u2029') < 0)) return s;
+        return s.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+    }
+
     void sync(JSONObject state) {
         if (state == null) return;
-        String json = state.toString();
+        String json = escapeJsLineSeparators(state.toString());
         if (!pageReady) {
             pendingSyncJson = json;
             return;
         }
         webView.evaluateJavascript("window.__whaleSync && window.__whaleSync(" + json + ");", null);
+    }
+
+    /** 在主线程安全执行一段前端 JS；若页面尚未就绪则入队待 onPageFinished 后补发。 */
+    void evalJs(final String js) {
+        if (js == null || js.isEmpty()) return;
+        final String safeJs = escapeJsLineSeparators(js);
+        Runnable task = new Runnable() {
+            @Override public void run() {
+                if (!pageReady) {
+                    if (pendingEvalJs.size() >= MAX_PENDING_EVAL) {
+                        pendingEvalJs.remove(0);
+                    }
+                    pendingEvalJs.add(safeJs);
+                    return;
+                }
+                try {
+                    webView.evaluateJavascript(safeJs, null);
+                } catch (Throwable ignored) {}
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+        } else {
+            ui.post(task);
+        }
     }
 
     void handleBack(final Runnable onExit) {
