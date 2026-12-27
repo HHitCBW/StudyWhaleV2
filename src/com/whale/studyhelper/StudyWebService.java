@@ -42,6 +42,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 后台刷课服务：用 1% 透明的悬浮 WebView 跑学习通网页 + 内嵌刷课脚本。
@@ -78,7 +79,18 @@ public class StudyWebService extends Service {
     private long lastFishSaveMs = 0;    // 上次落盘时间（wall clock）
     /** 每次注入脚本随机生成的桥令牌；页面脚本拿不到，旧令牌立即失效。 */
     private volatile String bridgeToken = "";
+    private volatile long activeEpoch = 0L;
+    private final GmXhrSession xhrSession = new GmXhrSession();
+    private final AtomicLong configVersion = new AtomicLong(1L);
     private boolean blocked = false;
+
+    /** 统一轮换 JS 桥令牌与请求代际，并异步取消旧代际在途 XHR。 */
+    private long rotateBridgeSession() {
+        bridgeToken = NetGuard.newToken();
+        long ep = xhrSession.advanceEpoch();
+        activeEpoch = ep;
+        return ep;
+    }
 
     public static void applyLive(Context c) {
         final StudyWebService s = INSTANCE;
@@ -101,6 +113,7 @@ public class StudyWebService extends Service {
                     patch.put("autoSubmit", o.optBoolean("autoSubmit", true));
                     patch.put("autoJump", o.optBoolean("autoJump", true));
                     patch.put("speed", o.optDouble("speed", 1.5));
+                    patch.put("configVersion", s.configVersion.incrementAndGet());
                     String js = "(function(){try{localStorage.setItem('cxConfig'," + JSONObject.quote(cfg)
                             + ");if(window.__cxApplyConfig){window.__cxApplyConfig(" + patch.toString()
                             + ");}}catch(e){}})();";
@@ -252,6 +265,8 @@ public class StudyWebService extends Service {
                 @Override
                 public void onPageStarted(WebView view, String url, Bitmap favicon) {
                     super.onPageStarted(view, url, favicon);
+                    // 页面开始导航立即作废旧页令牌并取消旧页在途 XHR（防切页加载期串台）
+                    rotateBridgeSession();
                     if (url != null) StudyState.currentUrl = url;
                     if (isLoginUrl(url)) handleNeedLogin();
                 }
@@ -346,20 +361,29 @@ public class StudyWebService extends Service {
         StudyState.currentUrl = url;
         String cfgLiteral = "{}";
         try { cfgLiteral = JSONObject.quote(Prefs.scriptConfigJson(this)); } catch (Throwable ignored) {}
-        bridgeToken = NetGuard.newToken();
-        String prelude = "(function(){var __wt='" + bridgeToken + "';try{localStorage.setItem('cxMigV105','1');"
+        final long ep = rotateBridgeSession();
+        if (ep <= 0L) return;
+        final long cfgVer = configVersion.get();
+        String prelude = "(function(){var __wt='" + bridgeToken + "';var __ep=" + ep + ";"
+                + "try{localStorage.setItem('cxMigV105','1');"
                 + "localStorage.setItem('cxConfig'," + cfgLiteral + ");}catch(e){}"
+                + "window.__cxConfigVersion=" + cfgVer + ";"
                 + "window.__cxRules=" + (deviceProfile == null ? "{}" : deviceProfile.rulesJson) + ";"
                 + "window.__cxBridge={status:function(s){try{AndroidBridge.studyStatusRaw(__wt,String(s));}catch(e){}},"
                 + "log:function(m,l){try{AndroidBridge.studyLogRaw(__wt,String(m),String(l));}catch(e){}},"
                 + "progress:function(c,d,p){try{AndroidBridge.studyProgressRaw(__wt,c|0,d|0,!!p);}catch(e){}}};"
-                + "var seq=0;window.__gmPending={};"
-                + "window.GM_xmlhttpRequest=function(opts){try{var id='gm'+(++seq);window.__gmPending[id]=opts||{};"
+                // 二次注入覆盖 __gmPending 前，先对旧代际残留请求回调错误，避免旧协程 Promise 永不 settle 锁死状态
+                + "try{var __oldP=window.__gmPending;if(__oldP&&typeof __oldP==='object'){"
+                + "Object.keys(__oldP).forEach(function(k){var o=__oldP[k];delete __oldP[k];"
+                + "try{if(o&&o.onerror)o.onerror({error:'epoch_replaced'});}catch(_){}});}}catch(_){}"
+                + "var seq=0;window.__gmEpoch=__ep;window.__gmPending={};"
+                + "window.GM_xmlhttpRequest=function(opts){try{var id='e'+__ep+'_'+(++seq);window.__gmPending[id]=opts||{};"
                 + "var hdrs=JSON.stringify((opts&&opts.headers)||{});"
-                + "AndroidBridge.gmXhrRaw(__wt,id,(opts&&opts.method)||'GET',(opts&&opts.url)||'',"
+                + "AndroidBridge.gmXhrRaw(__wt,__ep,id,(opts&&opts.method)||'GET',(opts&&opts.url)||'',"
                 + "opts&&opts.data!=null?String(opts.data):'',hdrs,(opts&&opts.timeout)||20000);"
                 + "}catch(e){try{if(opts&&opts.onerror)opts.onerror({error:String(e)});}catch(_){}}};"
-                + "window.__gmXhrDone=function(id,ok,status,text,err){var o=window.__gmPending[id];if(!o)return;"
+                + "window.__gmXhrDone=function(ep,id,ok,status,text,err){if(ep!==window.__gmEpoch)return;"
+                + "var o=window.__gmPending[id];if(!o)return;"
                 + "delete window.__gmPending[id];try{if(ok){if(o.onload)o.onload({status:status,responseText:text||''});}"
                 + "else{if(o.onerror)o.onerror({error:err||'network'});}}catch(e){}};"
                 + "})();\n";
@@ -411,6 +435,7 @@ public class StudyWebService extends Service {
                 .putString(Prefs.K_STUDY_CHAPTER, StudyState.chapterTitle)
                 .apply();
         if (webView != null) {
+            rotateBridgeSession();
             webView.stopLoading();
             webView.loadUrl(url);
         }
@@ -524,6 +549,9 @@ public class StudyWebService extends Service {
         }
         StudyState.serviceRunning = false;
         INSTANCE = null;
+        bridgeToken = "";
+        activeEpoch = -1L;
+        xhrSession.shutdown();
         if (mainHandler != null) mainHandler.removeCallbacksAndMessages(null);
         releaseLocks();
         flushFishLog(System.currentTimeMillis()); // 补写不到 60 秒的尾数
@@ -592,19 +620,20 @@ public class StudyWebService extends Service {
         }
 
         @JavascriptInterface
-        public void gmXhrRaw(final String token, final String id, final String method, final String url,
-                             final String data, final String headersJson, final int timeout) {
-            if (!ok(token)) return;
+        public void gmXhrRaw(final String token, final long reqEpoch, final String id, final String method,
+                             final String url, final String data, final String headersJson, final int timeout) {
+            if (!ok(token) || reqEpoch <= 0L || reqEpoch != activeEpoch || !xhrSession.isCurrent(reqEpoch)) return;
             final Context ctx = StudyWebService.this;
-            new Thread(new Runnable() {
+            xhrSession.submit(reqEpoch, id, new GmXhrSession.RequestRunner() {
                 @Override
-                public void run() {
+                public void run(GmXhrSession.CallHandle handle) {
                     HttpURLConnection conn = null;
                     int code = 0;
                     String text = "";
                     String err = "";
                     boolean gotResponse = false;
                     try {
+                        if (handle.isCancelled()) return;
                         if (!NetGuard.isAllowedBridgeUrl(url)) {
                             throw new IllegalArgumentException("blocked url (https public hosts only)");
                         }
@@ -614,6 +643,7 @@ public class StudyWebService extends Service {
                         }
                         URL u = new URL(url);
                         conn = (HttpURLConnection) u.openConnection();
+                        if (!handle.bindConnection(conn)) return;
                         // 不自动跟随重定向：避免跳到非 https/内网地址，也避免把 Authorization 带到别的主机
                         conn.setInstanceFollowRedirects(false);
                         conn.setConnectTimeout(Math.min(Math.max(timeout, 3000), 15000));
@@ -649,6 +679,7 @@ public class StudyWebService extends Service {
                                 conn.setRequestProperty(k, v);
                             }
                         } catch (Throwable ignored) {}
+                        if (handle.isCancelled()) return;
                         if (data != null && !data.isEmpty() && !"GET".equals(m) && !"HEAD".equals(m)) {
                             byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
                             if (bytes.length > 2 * 1024 * 1024) throw new IllegalArgumentException("request body too large");
@@ -658,25 +689,34 @@ public class StudyWebService extends Service {
                             os.flush();
                             os.close();
                         }
+                        if (handle.isCancelled()) return;
                         code = conn.getResponseCode();
                         InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
                         text = readAll(is);
                         gotResponse = true;
                     } catch (Throwable t) {
+                        if (handle.isCancelled()) return;
                         err = t.getClass().getSimpleName() + ": " + t.getMessage();
                     } finally {
-                        if (conn != null) conn.disconnect();
+                        handle.clearAbortAction();
+                        if (conn != null) {
+                            try { conn.disconnect(); } catch (Throwable ignored) {}
+                        }
                     }
+                    if (handle.isCancelled() || !xhrSession.isCurrent(reqEpoch)) return;
                     final boolean ok = gotResponse;
                     final int fcode = code;
                     final String ftext = text.length() > 3000000 ? text.substring(0, 3000000) : text;
                     final String ferr = err;
-                    mainHandler.post(new Runnable() {
+                    final Handler mh = mainHandler;
+                    if (mh == null) return;
+                    mh.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (webView == null) return;
+                            if (webView == null || !xhrSession.isCurrent(reqEpoch)) return;
                             try {
-                                String js = "window.__gmXhrDone(" + JSONObject.quote(id) + "," + ok + "," + fcode
+                                String js = "window.__gmXhrDone(" + reqEpoch + "," + JSONObject.quote(id)
+                                        + "," + ok + "," + fcode
                                         + "," + JSONObject.quote(ftext == null ? "" : ftext)
                                         + "," + JSONObject.quote(ferr == null ? "" : ferr) + ");";
                                 webView.evaluateJavascript(js, null);
@@ -684,7 +724,7 @@ public class StudyWebService extends Service {
                         }
                     });
                 }
-            }, "whale-gm-xhr").start();
+            }, null);
         }
     }
 

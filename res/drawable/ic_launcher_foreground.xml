@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 极简几何鲸鱼主剪影（严格位于 72dp 安全区内） -->
+    <path
+        android:fillColor="#B85434"
+        android:pathData="M29,63 C37,63 44.5,57.5 50,48.5 C52.8,44 55.5,37 55.5,31.5 C55.5,40.5 61,47.5 69.5,47.5 C74,47.5 77.5,45 79.5,42 C77.5,54.5 68.5,63.5 55.5,66.2 C48,67.8 39,69.5 29,63 Z" />
+    <!-- 鲸尾上扬折弧 -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#B85434"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M55.5,32.5 C52.8,27 46,24.5 40,26.2 C44.5,29.8 48,34.2 49.8,39.5" />
+    <!-- 柔和暖陶水平水纹 -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#40B85434"
+        android:strokeWidth="3.8"
+        android:strokeLineCap="round"
+        android:pathData="M31,75.5 L77,75.5" />
+</vector>
