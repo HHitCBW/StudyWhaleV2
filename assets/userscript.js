@@ -74,11 +74,63 @@
     } catch (e) { /* ignore */ }
   }
   let CONFIG = loadConfig();
+  let configVersion = (typeof window !== 'undefined' && typeof window.__cxConfigVersion === 'number' && Number.isFinite(window.__cxConfigVersion))
+    ? window.__cxConfigVersion
+    : 1;
+  let activeCtrl = null;
+  let aiFailCount = 0;
+  let aiCooldownUntil = 0;
+  let aiCooldownWarned = false;
+
+  function bumpConfigVersion(patch) {
+    const prev = { aiKey: CONFIG.aiKey, aiUrl: CONFIG.aiUrl, aiModel: CONFIG.aiModel, aiEnabled: CONFIG.aiEnabled };
+    const hasExplicitVersion = !!(patch && typeof patch.configVersion === 'number' && Number.isFinite(patch.configVersion) && patch.configVersion > configVersion);
+    if (hasExplicitVersion) {
+      configVersion = patch.configVersion;
+    } else {
+      configVersion++;
+    }
+    const aiFieldsUpdated = !!(patch && (
+      // 宿主下发真实 Key 始终使用固定占位符 "__native__"，只要带 aiKey 且启用 AI（或带新 configVersion）即视为可能更换了真实 Key
+      ('aiKey' in patch && (patch.aiKey !== prev.aiKey || (patch.aiKey === '__native__' && hasExplicitVersion))) ||
+      ('aiUrl' in patch && patch.aiUrl !== prev.aiUrl) ||
+      ('aiModel' in patch && patch.aiModel !== prev.aiModel) ||
+      ('aiEnabled' in patch && patch.aiEnabled !== prev.aiEnabled)
+    ));
+    if (aiFieldsUpdated) {
+      // 用户修改 AI 配置后立即解除旧配置触发的 10 分钟熔断
+      aiFailCount = 0;
+      aiCooldownUntil = 0;
+      aiCooldownWarned = false;
+    }
+  }
+
+  function isCtrlAlive(ctrl) {
+    const target = ctrl || activeCtrl;
+    return !target || !target.disposed;
+  }
+
+  function isNodeConnected(node) {
+    if (!node) return false;
+    if (typeof node.isConnected === 'boolean') return node.isConnected;
+    const doc = node.ownerDocument;
+    if (!doc) return true;
+    const root = doc.documentElement || doc.body;
+    if (root && typeof root.contains === 'function') return root.contains(node);
+    return true;
+  }
+
   // [StudyWhale] 允许 Android 宿主动态调整配置（门槛/AI Key 等），无需重载页面
   try {
     window.__cxGetConfig = function () { return CONFIG; };
     window.__cxApplyConfig = function (patch) {
-      try { Object.assign(CONFIG, patch || {}); saveConfig(CONFIG); } catch (e) {}
+      try {
+        const cleanPatch = patch && typeof patch === 'object' ? Object.assign({}, patch) : {};
+        bumpConfigVersion(cleanPatch);
+        delete cleanPatch.configVersion;
+        Object.assign(CONFIG, cleanPatch);
+        saveConfig(CONFIG);
+      } catch (e) {}
     };
   } catch (e) {}
 
@@ -144,6 +196,27 @@
   const sleep = (s) => new Promise((r) => setTimeout(r, s * 1000));
   const randomSleep = (min, max) => sleep(Math.floor(Math.random() * (max - min + 1)) + min);
 
+  function sleepCancelable(s, ctrl, cancelCheck) {
+    const ms = Math.max(0, Math.round((Number(s) || 0) * 1000));
+    if (ms === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      if (!isCtrlAlive(ctrl) || (cancelCheck && cancelCheck())) { resolve(); return; }
+      let done = false;
+      let tid = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (tid !== null) { try { clearTimeout(tid); } catch (e) {} }
+        resolve();
+      };
+      tid = setTimeout(finish, ms);
+      const target = ctrl || activeCtrl;
+      if (target && typeof target.addCleanup === 'function') {
+        target.addCleanup(finish);
+      }
+    });
+  }
+
   function waitElementLoaded(win, selector, timeoutMs = 60000) {
     timeoutMs = Math.round(timeoutMs * ruleNum('waitScale', 1));
     return new Promise((resolve, reject) => {
@@ -204,6 +277,7 @@
   let logLines = [];
 
   function setStatus(text) {
+    if (!isCtrlAlive()) return;
     try { if (typeof AndroidBridge !== 'undefined' && AndroidBridge.studyStatus) AndroidBridge.studyStatus(String(text)); } catch (e) {}
     const el = document.getElementById('cxStatus');
     if (el) el.textContent = text;
@@ -332,7 +406,13 @@
   function startReporterHeartbeat() {
     if (!(CONFIG.reportUrl || '').trim()) return;
     pushReport(true);
-    setInterval(() => pushReport(false), 10000);
+    const id = setInterval(() => {
+      if (!isCtrlAlive()) { clearInterval(id); return; }
+      pushReport(false);
+    }, 10000);
+    if (activeCtrl && typeof activeCtrl.addCleanup === 'function') {
+      activeCtrl.addCleanup(() => clearInterval(id));
+    }
   }
 
   function initPanel() {
@@ -481,18 +561,20 @@
       '<div class="btns"><button id="cfgClose">关闭</button><button id="cfgSave">保存</button></div>';
     document.body.appendChild(panel);
     document.getElementById('cfgSave').addEventListener('click', () => {
-      CONFIG.speed = parseFloat(document.getElementById('cfgSpeed').value) || 1;
-      if (CONFIG.speed < 1) CONFIG.speed = 1;
-      if (CONFIG.speed > 2) CONFIG.speed = 2;
-      CONFIG.aiEnabled = document.getElementById('cfgAI').checked;
-      CONFIG.aiKey = document.getElementById('cfgAIKey').value.trim();
-      CONFIG.aiModel = document.getElementById('cfgAIModel').value.trim() || 'deepseek-reasoner';
-      CONFIG.aiUrl = document.getElementById('cfgAIUrl').value.trim() || 'https://api.deepseek.com/v1/chat/completions';
-      CONFIG.deliberateErrorRate = (parseFloat(document.getElementById('cfgErrRate').value) || 0) / 100;
-      CONFIG.dailyLimitMinutes = parseFloat(document.getElementById('cfgDaily').value) || 0;
-      CONFIG.autoSubmit = document.getElementById('cfgSubmit').checked;
-      CONFIG.autoJump = document.getElementById('cfgJump').checked;
-      CONFIG.reportUrl = document.getElementById('cfgReport').value.trim();
+      const nextPatch = {
+        speed: Math.min(2, Math.max(1, parseFloat(document.getElementById('cfgSpeed').value) || 1)),
+        aiEnabled: document.getElementById('cfgAI').checked,
+        aiKey: document.getElementById('cfgAIKey').value.trim(),
+        aiModel: document.getElementById('cfgAIModel').value.trim() || 'deepseek-reasoner',
+        aiUrl: document.getElementById('cfgAIUrl').value.trim() || 'https://api.deepseek.com/v1/chat/completions',
+        deliberateErrorRate: (parseFloat(document.getElementById('cfgErrRate').value) || 0) / 100,
+        dailyLimitMinutes: parseFloat(document.getElementById('cfgDaily').value) || 0,
+        autoSubmit: document.getElementById('cfgSubmit').checked,
+        autoJump: document.getElementById('cfgJump').checked,
+        reportUrl: document.getElementById('cfgReport').value.trim()
+      };
+      bumpConfigVersion(nextPatch);
+      Object.assign(CONFIG, nextPatch);
       saveConfig(CONFIG);
       log('配置已保存(倍速 ' + CONFIG.speed + 'x, AI ' + (CONFIG.aiEnabled ? '开' : '关') + ')', 'ok');
       panel.remove();
@@ -594,11 +676,9 @@
       return { form: '木课工具', answer: String(res.data || '').split('#') };
     } catch (e) { return { form: '木课工具', answer: [] }; }
   }
-  let aiFailCount = 0;
-  let aiCooldownUntil = 0;
-  let aiCooldownWarned = false;
   function channelAI(q) {
     return new Promise((resolve) => {
+      const reqCfgVer = configVersion;
       if (Date.now() < aiCooldownUntil) {
         if (!aiCooldownWarned) {
           aiCooldownWarned = true;
@@ -623,16 +703,19 @@
       }
       const data = JSON.stringify(dataObj);
       const done = (answer, errLog) => {
+        // 旧配置发出的延迟失败回调不得污染新配置的熔断计数
         if (errLog) {
-          aiFailCount++;
-          log(`AI 请求失败(${aiFailCount}/3): ${errLog}`, 'err');
-          if (aiFailCount >= 3) {
-            aiCooldownUntil = Date.now() + 10 * 60 * 1000;
-            aiCooldownWarned = false;
-            aiFailCount = 0;
-            log('AI 通道连续失败 3 次,暂停 10 分钟后自动重试。常见原因:Key 错误/余额不足/接口地址或模型名填错', 'warn');
+          if (reqCfgVer === configVersion) {
+            aiFailCount++;
+            log(`AI 请求失败(${aiFailCount}/3): ${errLog}`, 'err');
+            if (aiFailCount >= 3) {
+              aiCooldownUntil = Date.now() + 10 * 60 * 1000;
+              aiCooldownWarned = false;
+              aiFailCount = 0;
+              log('AI 通道连续失败 3 次,暂停 10 分钟后自动重试。常见原因:Key 错误/余额不足/接口地址或模型名填错', 'warn');
+            }
           }
-        } else {
+        } else if (reqCfgVer === configVersion) {
           aiFailCount = 0;
           aiCooldownUntil = 0;
           aiCooldownWarned = false;
@@ -672,7 +755,7 @@
     });
   }
 
-  // [StudyWhale] 解析 {"answer": "...", "confidence": 0.9}；解析不了时退回旧解析并给 0.5
+  // [StudyWhale] 解析 {"answer": "...", "confidence": 0.9}；解析失败或缺失置信度时保守置 0（不确定时不提交）
   function parseAIJsonAnswer(type, content) {
     let raw = String(content || '').trim();
     raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
@@ -683,9 +766,24 @@
       try {
         const o = JSON.parse(m[0]);
         let a = (o.answer !== undefined && o.answer !== null) ? o.answer : o['答案'];
-        if (a !== undefined && a !== null) answer = Array.isArray(a) ? a.join('') : String(a);
-        const c = Number(o.confidence !== undefined ? o.confidence : o['置信度']);
-        if (!isNaN(c)) conf = c;
+        if (a !== undefined && a !== null) {
+          if (Array.isArray(a)) {
+            if (String(type) === '2') {
+              answer = a.map((x) => String(x == null ? '' : x).trim()).filter(Boolean).join('|');
+            } else if (String(type) === '1') {
+              answer = a.join('');
+            } else {
+              answer = a.map((x) => String(x == null ? '' : x).trim()).filter(Boolean).join('\n');
+            }
+          } else {
+            answer = String(a);
+          }
+        }
+        const rawConf = o.confidence !== undefined ? o.confidence : o['置信度'];
+        if (rawConf !== undefined && rawConf !== null && rawConf !== '') {
+          const c = Number(rawConf);
+          if (Number.isFinite(c)) conf = c;
+        }
       } catch (e) {}
     }
     if (!answer) { answer = raw; conf = null; }
@@ -696,7 +794,7 @@
     } else {
       answers = parseAIAnswer(type, answer);
     }
-    if (conf === null) conf = 0.5;
+    if (conf === null || !Number.isFinite(conf) || conf < 0) conf = 0;
     if (conf > 1) conf = conf > 100 ? 100 : conf;
     if (conf > 1) conf = conf / 100;
     return { answers: answers, confidence: Math.max(0, Math.min(1, conf)) };
@@ -708,7 +806,12 @@
     switch (String(q.type)) {
       case '3': return `${base}\n判断题。题目:${q.question}\nanswer 字段填 "正确" 或 "错误"。`;
       case '1': return `${base}\n多选题。题目:${q.question}\n选项:${opts}\nanswer 字段填所有正确选项的字母组合(如 ABD)。`;
-      case '2': return `${base}\n填空题。题目:${q.question}\nanswer 字段填答案,多个空用 | 分隔。`;
+      case '2': {
+        const blankHint = (q.blankCount && q.blankCount > 1)
+          ? `本题共有 ${q.blankCount} 个空，必须按顺序给出全部 ${q.blankCount} 个答案并用 | 分隔。`
+          : '多个空用 | 分隔。';
+        return `${base}\n填空题。题目:${q.question}\nanswer 字段填答案,${blankHint}`;
+      }
       case '0': return `${base}\n单选题。题目:${q.question}\n选项:${opts}\nanswer 字段填正确选项的字母(如 C)。`;
       default: return `${base}\n简答题。题目:${q.question}\nanswer 字段填完整答案:若题目要求字数(例如"不少于800字""800字以上"),必须写够该字数;不要"以下是""简答如下"之类的开场白,也不要写提纲。`;
     }
@@ -760,23 +863,27 @@
 
   /* ==================== 题目提取 ==================== */
   // 章节测验(.TiMu 容器)
-  function extractQuizQuestion(el) {
+  function extractQuizQuestion(el, win) {
     try {
       const label = el.querySelector('.clearfix .fontLabel');
       const titleEl = label || el.querySelector('.Zy_TItle');
       const text = cl(clean(titleEl ? titleEl.innerHTML : ''));
       if (!text) return null;
       const typeInput = el.querySelector('input[name^=answertype]');
-      const type = typeInput ? typeInput.value : '0';
+      const type = typeInput ? String(typeInput.value).trim() : '0';
       // 选项:多种结构兜底(学习通不同版本选项 DOM 不同)
       let options = Array.from(el.querySelectorAll('ul li .after')).map((o) => clean(o.innerHTML)).filter(Boolean);
       if (!options.length) options = Array.from(el.querySelectorAll('ul li')).map((o) => clean(o.innerHTML)).filter(Boolean);
       if (!options.length) options = Array.from(el.querySelectorAll('.answerBg, .num_option, .after')).map((o) => clean(o.innerHTML)).filter(Boolean);
-      return { question: text, options, type };
+      const q = { question: text, options, type };
+      if (type === '2') {
+        q.blankCount = collectLogicalTextSlots(el, win).length;
+      }
+      return q;
     } catch (e) { return null; }
   }
   // 作业页(.questionLi 容器)
-  function extractWorkQuestion(el) {
+  function extractWorkQuestion(el, win) {
     try {
       const mark = el.querySelector('.mark_name');
       let html = mark ? mark.innerHTML : '';
@@ -784,13 +891,17 @@
       const text = cl(clean(idx >= 0 ? html.substring(idx + 7) : html));
       if (!text) return null;
       const typeInput = el.querySelector('input[name^=answertype]');
-      const type = typeInput ? typeInput.value : '0';
+      const type = typeInput ? String(typeInput.value).trim() : '0';
       const options = Array.from(el.querySelectorAll('.answer_p')).map((o) => clean(o.innerHTML));
-      return { question: text, options, type };
+      const q = { question: text, options, type };
+      if (type === '2') {
+        q.blankCount = collectLogicalTextSlots(el, win).length;
+      }
+      return q;
     } catch (e) { return null; }
   }
 
-  /* ==================== 自动作答 ==================== */
+  /* ==================== 自动作答与回读验证 ==================== */
   function matchAnswer(answerArr, options) {
     const idx = [];
     const opts = (options || []).map((o) => cl(clean(String(o))));
@@ -812,22 +923,84 @@
     return idx;
   }
 
+  // 解析多选题期望项数量，避免答案含多项但仅命中部分选项时误判通过
+  function expectedChoiceCount(answerArr, type) {
+    if (String(type) === '0') return 1;
+    const tokens = new Set();
+    for (const raw of (answerArr || [])) {
+      const a = cl(clean(String(raw)));
+      if (!a) continue;
+      if (/^[A-Ha-h]+$/.test(a)) {
+        a.toUpperCase().split('').forEach((ch) => tokens.add(ch));
+      } else {
+        tokens.add(a);
+      }
+    }
+    return tokens.size;
+  }
+
   // 清空当前已勾选的选项(重做时避免旧答案残留叠加)
   function clearCurrent(el) {
     el.querySelectorAll('input[type=radio], input[type=checkbox]').forEach((inp) => {
-      if (inp.checked) { try { inp.click(); } catch (e) { /* ignore */ } }
+      if (inp.checked) {
+        try { inp.click(); } catch (e) { /* ignore */ }
+        if (inp.checked && inp.type === 'checkbox') {
+          try { inp.checked = false; } catch (e) { /* ignore */ }
+        }
+      }
     });
   }
 
-  function setQuizAnswer(answerArr, q, el, win) {
+  // 安全勾选单个选项容器，避免 input.click() + li.click() 造成复选框反选
+  function selectOptionContainer(container, input) {
+    if (input) {
+      if (!input.checked) {
+        try { input.click(); } catch (e) { /* ignore */ }
+      }
+      if (!input.checked && container) {
+        try { container.click(); } catch (e) { /* ignore */ }
+      }
+      return !!input.checked;
+    }
+    if (container) {
+      try { container.click(); return true; } catch (e) { return false; }
+    }
+    return false;
+  }
+
+  function hasVisualSelectionState(node) {
+    if (!node) return false;
+    if (node.checked === true) return true;
+    if (typeof node.getAttribute === 'function') {
+      if (String(node.getAttribute('aria-checked') || '').toLowerCase() === 'true') return true;
+    }
+    const cls = String(node.className || '');
+    return /\b(check_answer|checked|selected|active|on|ans-selected)\b/i.test(cls);
+  }
+
+  function parseJudgeIntent(answerArr) {
+    const ans = String((answerArr && answerArr[0]) || '');
+    const isTrue = /(^|[,|#])(True|true|正确|对|√|T|是)([,|#]|$)/.test(ans);
+    const isFalse = /(^|[,|#])(False|false|错误|错|×|F|否)([,|#]|$)/.test(ans);
+    if (isTrue === isFalse) return null; // 同时匹配或均不匹配视为不确定
+    return isTrue;
+  }
+
+  function setQuizAnswer(answerArr, q, el, win, writeCtx) {
+    if (!q || !el || !Array.isArray(answerArr) || !answerArr.length) return false;
+    const typeStr = String(q.type);
+    if (!SUPPORTED_QUESTION_TYPES.has(typeStr)) return false;
     const $$ = (sel) => Array.from(el.querySelectorAll(sel));
-    switch (String(q.type)) {
+    switch (typeStr) {
       case '0':
       case '1': {
         let idx = matchAnswer(answerArr, q.options);
         if (!idx.length) return false;
+        const needCount = expectedChoiceCount(answerArr, typeStr);
+        if (typeStr === '0' && idx.length > 1) idx = [idx[0]];
+        if (typeStr === '1' && needCount > 0 && idx.length < needCount) return false;
         // 拟人:单选题按配置概率故意点错(多选不故意错)
-        if (String(q.type) === '0' && CONFIG.deliberateErrorRate > 0 && Math.random() < CONFIG.deliberateErrorRate && q.options && q.options.length > 1) {
+        if (typeStr === '0' && CONFIG.deliberateErrorRate > 0 && Math.random() < CONFIG.deliberateErrorRate && q.options && q.options.length > 1) {
           const wrongIdx = [];
           for (let i = 0; i < q.options.length; i++) if (!idx.includes(i)) wrongIdx.push(i);
           if (wrongIdx.length) {
@@ -835,51 +1008,65 @@
             log('🎭 拟人模式:本题故意答错(配置概率)', 'info');
           }
         }
+        if (writeCtx) writeCtx.expectedChoiceIdx = idx.slice();
         clearCurrent(el);
         const lis = $$('ul li');
         if (lis.length) {
-          lis.forEach((li, i) => {
-            if (idx.includes(i)) {
-              const input = li.querySelector('input[type=radio], input[type=checkbox]');
-              try { if (input) input.click(); } catch (e) { /* ignore */ }
-              try { li.click(); } catch (e) { /* ignore */ }
-            }
-          });
-          return true;
+          let allClicked = true;
+          for (const i of idx) {
+            const li = lis[i];
+            if (!li) { allClicked = false; continue; }
+            const input = li.querySelector('input[type=radio], input[type=checkbox]');
+            if (!selectOptionContainer(li, input)) allClicked = false;
+          }
+          return allClicked;
         }
         // 兜底1:直接点第 idx 个选项控件
         const inputs = $$('input[type=radio], input[type=checkbox]');
         if (inputs.length) {
-          idx.forEach((i) => { const inp = inputs[i]; if (inp) { try { inp.click(); } catch (e) { /* ignore */ } } });
-          return true;
+          let allClicked = true;
+          for (const i of idx) {
+            const inp = inputs[i];
+            if (!inp || !selectOptionContainer(null, inp)) allClicked = false;
+          }
+          return allClicked;
         }
         // 兜底2:点第 idx 个常见选项容器
         const optEls = $$('.answerBg, .num_option, .after, .ans-opt');
         if (optEls.length) {
-          idx.forEach((i) => { const o = optEls[i]; if (o) { try { o.click(); } catch (e) { /* ignore */ } } });
-          return true;
+          let allClicked = true;
+          for (const i of idx) {
+            const o = optEls[i];
+            if (!o) { allClicked = false; continue; }
+            const inp = o.querySelector && o.querySelector('input[type=radio], input[type=checkbox]');
+            if (!selectOptionContainer(o, inp)) allClicked = false;
+          }
+          return allClicked;
         }
         return false;
       }
       case '3': {
-        const ans = String(answerArr[0] || '');
-        const isTrue = /(^|[,|#])(True|true|正确|对|√|T|是)([,|#]|$)/.test(ans);
-        const isFalse = /(^|[,|#])(False|false|错误|错|×|F|否)([,|#]|$)/.test(ans);
-        if (!isTrue && !isFalse) return false;
-        let wantTrue = isTrue, wantFalse = isFalse;
+        let wantTrue = parseJudgeIntent(answerArr);
+        if (wantTrue === null) return false;
         if (CONFIG.deliberateErrorRate > 0 && Math.random() < CONFIG.deliberateErrorRate) {
-          wantTrue = isFalse; wantFalse = isTrue;
+          wantTrue = !wantTrue;
           log('🎭 拟人模式:本题故意答错(配置概率)', 'info');
         }
+        if (writeCtx) writeCtx.expectedJudgeTrue = wantTrue;
         clearCurrent(el);
-        $$('ul li').forEach((li) => {
-          const input = li.querySelector('input');
-          const val = input ? String(input.value) : '';
-          if ((wantTrue && val === 'true') || (wantFalse && val === 'false')) {
-            try { li.click(); } catch (e) { /* ignore */ }
+        const lis = $$('ul li');
+        let matched = false;
+        for (const li of lis) {
+          const input = li.querySelector('input[type=radio], input[type=checkbox], input');
+          const val = input ? String(input.value).toLowerCase() : '';
+          const txt = clean(li.textContent || '');
+          const isTrueLi = val === 'true' || /^(正确|对|√)$/.test(txt.replace(/^[A-Ha-h][、.．:)\s]+/, '').trim());
+          const isFalseLi = val === 'false' || /^(错误|错|×)$/.test(txt.replace(/^[A-Ha-h][、.．:)\s]+/, '').trim());
+          if ((wantTrue && isTrueLi) || (!wantTrue && isFalseLi)) {
+            if (selectOptionContainer(li, input)) matched = true;
           }
-        });
-        return true;
+        }
+        return matched;
       }
       case '2':
       case '4':
@@ -887,22 +1074,29 @@
       case '6':
       case '7':
       case '9': {
-        return fillTextAnswer(el, answerArr, win);
+        return fillTextAnswer(el, answerArr, win, typeStr, writeCtx);
       }
       default:
         return false;
     }
   }
 
-  // ===== 文本类(填空/简答)填写:兼容 UEditor 等富文本编辑器(正文在 iframe 里) =====
-  // 关键:UEditor 的正文是 iframe 内的 contenteditable body,顶层只有隐藏 textarea,
-  // 直接给顶层 textarea 赋值用户看不到任何东西。这里必须逐层找、写完回读校验。
+  // ===== 文本类(填空/简答)填写与多 UEditor 精确定位 =====
+  function stripTags(s) {
+    return String(s || '').replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, '');
+  }
   function textValueOf(node) {
     try {
       if (!node) return '';
-      if (typeof node.value === 'string' && node.value) return node.value;
-      return (node.innerText || node.textContent || '').replace(/\s+/g, '');
+      if (typeof node.value === 'string') return stripTags(node.value);
+      return stripTags(node.innerText || node.textContent || '');
     } catch (e) { return ''; }
+  }
+  function isTextMatched(actualRaw, expectedRaw) {
+    const actual = stripTags(actualRaw);
+    const expected = stripTags(expectedRaw);
+    if (!expected) return false;
+    return actual === expected || (expected.length >= 6 && actual.includes(expected));
   }
   function isRichHost(node, frame) {
     try {
@@ -911,58 +1105,234 @@
       return /edui|ueditor|cke|ql-editor|w-e-text/i.test(tag);
     } catch (e) { return false; }
   }
+
+  // 计算节点在容器 el 内的 DOM 前序位置，保证多空与多 UEditor 顺序严格一致
+  function buildDomOrderMap(root) {
+    const order = new Map();
+    let idx = 0;
+    const walk = (node) => {
+      if (!node) return;
+      order.set(node, idx++);
+      const kids = node.children || [];
+      for (let i = 0; i < kids.length; i++) walk(kids[i]);
+    };
+    walk(root);
+    return order;
+  }
+
+  function orderOfNode(orderMap, node) {
+    let cur = node;
+    while (cur) {
+      if (orderMap.has(cur)) return orderMap.get(cur);
+      cur = cur.parentElement;
+    }
+    return Number.MAX_SAFE_INTEGER;
+  }
+
+  // 严格按当前题目容器 el 收集归属于该题的 UEditor 实例（禁止写错到其他题的 UE 实例）
+  function findUEInstancesInContainer(el, win) {
+    const matched = [];
+    if (!el || !win || !win.UE) return matched;
+    const UE = win.UE;
+    const seen = new Set();
+    const orderMap = buildDomOrderMap(el);
+
+    const elTextareas = Array.from(el.querySelectorAll('textarea'));
+    const taByKey = new Map();
+    elTextareas.forEach((ta) => {
+      const id = ta.id || (ta.getAttribute && ta.getAttribute('id'));
+      const name = ta.name || (ta.getAttribute && ta.getAttribute('name'));
+      if (id) taByKey.set(String(id), ta);
+      if (name && !taByKey.has(String(name))) taByKey.set(String(name), ta);
+    });
+
+    const belongsToEl = (ed) => {
+      if (!ed || typeof ed.setContent !== 'function') return null;
+      if (ed.container && typeof el.contains === 'function' && el.contains(ed.container)) return ed.container;
+      if (ed.textarea && typeof el.contains === 'function' && el.contains(ed.textarea)) return ed.textarea;
+      if (ed.iframe && typeof el.contains === 'function' && el.contains(ed.iframe)) return ed.iframe;
+      if (ed.key && taByKey.has(String(ed.key))) return taByKey.get(String(ed.key));
+      if (ed.uid && taByKey.has(String(ed.uid))) return taByKey.get(String(ed.uid));
+      return null;
+    };
+
+    if (UE.instants && typeof UE.instants === 'object') {
+      for (const k of Object.keys(UE.instants)) {
+        const ed = UE.instants[k];
+        if (!ed || seen.has(ed)) continue;
+        const anchor = belongsToEl(ed);
+        if (anchor) {
+          seen.add(ed);
+          matched.push({
+            editor: ed,
+            anchor,
+            textarea: ed.textarea || (ed.key && taByKey.get(String(ed.key))) || null,
+            iframe: ed.iframe || null,
+            order: orderOfNode(orderMap, anchor)
+          });
+        }
+      }
+    }
+
+    // 兜底：若当前题目容器内仍有未在 UE.instants 中命中的隐藏 textarea，按自身 id/name 精确查询 UE.getEditor
+    if (typeof UE.getEditor === 'function') {
+      for (const ta of elTextareas) {
+        if (ta.offsetParent !== null) continue;
+        const key = (ta.id || (ta.getAttribute && ta.getAttribute('id')) || ta.name || (ta.getAttribute && ta.getAttribute('name')) || '').trim();
+        if (!key) continue;
+        try {
+          const ed = UE.getEditor(key);
+          if (ed && typeof ed.setContent === 'function' && !seen.has(ed)) {
+            const anchor = belongsToEl(ed) || ta;
+            seen.add(ed);
+            matched.push({
+              editor: ed,
+              anchor,
+              textarea: ta,
+              iframe: ed.iframe || null,
+              order: orderOfNode(orderMap, anchor)
+            });
+          }
+        } catch (e) { /* ignore */ }
+      }
+    }
+
+    matched.sort((a, b) => a.order - b.order);
+    return matched;
+  }
+
   function collectTextTargets(el) {
     const rich = [];   // 富文本(iframe body / contenteditable)
     const plain = [];  // textarea / 单行 input
+    if (!el) return { rich, plain };
     const seen = new Set();
-    const pushRich = (doc, node) => {
+    const pushRich = (doc, node, anchor) => {
       if (!node || seen.has(node)) return;
       seen.add(node);
-      rich.push({ kind: 'rich', doc, node });
+      rich.push({ kind: 'rich', doc, node, anchor: anchor || node });
     };
     const scanFrames = (root) => Array.from(root.querySelectorAll('iframe')).forEach((f) => {
       try {
         const doc = f.contentDocument;
         if (!doc || !doc.body) return;
-        if (isRichHost(doc.body, f)) pushRich(doc, doc.body);
+        if (isRichHost(doc.body, f)) pushRich(doc, doc.body, f);
       } catch (e) { /* 跨域跳过 */ }
     });
     scanFrames(el);
-    Array.from(el.querySelectorAll('[contenteditable="true"], [contenteditable=""]')).forEach((n) => pushRich(n.ownerDocument, n));
-    // 有的页面把编辑器渲染在题目容器之外 → 扩大到整页再找一次
-    if (!rich.length) {
-      scanFrames(document);
-      Array.from(document.querySelectorAll('[contenteditable="true"], .edui-body, .ql-editor, .w-e-text, .cke_editable')).forEach((n) => pushRich(n.ownerDocument, n));
-    }
+    Array.from(el.querySelectorAll('[contenteditable="true"], [contenteditable=""]')).forEach((n) => pushRich(n.ownerDocument, n, n));
+
     const pushPlain = (n) => plain.push({
       kind: (n.tagName || '').toLowerCase() === 'textarea' ? 'textarea' : 'input',
       doc: n.ownerDocument,
       node: n,
+      anchor: n,
       hidden: n.offsetParent === null
     });
     Array.from(el.querySelectorAll('textarea')).forEach(pushPlain);
     Array.from(el.querySelectorAll('input[type=text], input:not([type])')).forEach(pushPlain);
-    if (!plain.length) {
-      Array.from(document.querySelectorAll('textarea')).forEach(pushPlain);
-      Array.from(document.querySelectorAll('.questionLi input[type=text], .TiMu input[type=text]')).forEach(pushPlain);
+
+    // 仅在“当前文档确认只有唯一一道题且容器内无任何输入控件”时才谨慎查找同文档外置编辑器；多题页面绝不跨题扫描
+    const ownerDoc = el.ownerDocument;
+    if (!rich.length && !plain.length && ownerDoc) {
+      const allQs = ownerDoc.querySelectorAll('.TiMu, .questionLi');
+      if (allQs.length <= 1) {
+        scanFrames(ownerDoc);
+        Array.from(ownerDoc.querySelectorAll('[contenteditable="true"], .edui-body, .ql-editor, .w-e-text, .cke_editable')).forEach((n) => pushRich(n.ownerDocument, n, n));
+        if (!rich.length) {
+          Array.from(ownerDoc.querySelectorAll('textarea')).forEach(pushPlain);
+        }
+      }
     }
     return { rich, plain };
   }
+
+  // 将当前题的 UEditor / 富文本 / 可见输入框归一化为有序、不重复的逻辑空格槽位
+  function collectLogicalTextSlots(el, win) {
+    const slots = [];
+    if (!el) return slots;
+    const orderMap = buildDomOrderMap(el);
+    const claimedNodes = new Set();
+
+    const markClaimed = (node) => {
+      if (!node) return;
+      claimedNodes.add(node);
+    };
+
+    // 1) 优先归属到当前题目容器的 UEditor 实例
+    const ueList = findUEInstancesInContainer(el, win);
+    for (const item of ueList) {
+      slots.push({
+        kind: 'ue',
+        editor: item.editor,
+        anchor: item.anchor,
+        textarea: item.textarea,
+        iframe: item.iframe,
+        order: item.order
+      });
+      markClaimed(item.textarea);
+      markClaimed(item.iframe);
+      try {
+        if (item.iframe && item.iframe.contentDocument && item.iframe.contentDocument.body) {
+          markClaimed(item.iframe.contentDocument.body);
+        }
+      } catch (e) { /* ignore */ }
+      if (item.editor && item.editor.container && typeof item.editor.container.querySelectorAll === 'function') {
+        item.editor.container.querySelectorAll('iframe, textarea, [contenteditable]').forEach((n) => {
+          markClaimed(n);
+          try {
+            if (n.contentDocument && n.contentDocument.body) markClaimed(n.contentDocument.body);
+          } catch (e) { /* ignore */ }
+        });
+      }
+    }
+
+    // 2) 未被 UE 认领的富文本槽位与可见普通输入框
+    const { rich, plain } = collectTextTargets(el);
+    for (const r of rich) {
+      if (claimedNodes.has(r.node) || claimedNodes.has(r.anchor)) continue;
+      markClaimed(r.node);
+      markClaimed(r.anchor);
+      slots.push({
+        kind: 'rich',
+        doc: r.doc,
+        node: r.node,
+        anchor: r.anchor,
+        order: orderOfNode(orderMap, r.anchor)
+      });
+    }
+    for (const p of plain) {
+      if (p.hidden || claimedNodes.has(p.node)) continue;
+      markClaimed(p.node);
+      slots.push({
+        kind: 'plain',
+        doc: p.doc,
+        node: p.node,
+        anchor: p.anchor,
+        order: orderOfNode(orderMap, p.anchor)
+      });
+    }
+
+    slots.sort((a, b) => a.order - b.order);
+    return slots;
+  }
+
   function writeRich(t, text) {
     const { doc, node } = t;
     try { if (node.focus) node.focus(); } catch (e) { /* ignore */ }
     try {
       if (doc && doc.execCommand) {
-        const sel = doc.getSelection ? doc.getSelection() : doc.defaultView.getSelection();
-        const range = doc.createRange();
-        range.selectNodeContents(node);
-        sel.removeAllRanges();
-        sel.addRange(range);
-        doc.execCommand('delete', false, null);
-        doc.execCommand('insertText', false, text);
+        const sel = doc.getSelection ? doc.getSelection() : (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection());
+        const range = doc.createRange && doc.createRange();
+        if (sel && range) {
+          range.selectNodeContents(node);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          doc.execCommand('delete', false, null);
+          doc.execCommand('insertText', false, text);
+        }
       }
     } catch (e) { /* ignore */ }
-    if (textValueOf(node).length < Math.min(6, text.length)) {
+    if (!isTextMatched(textValueOf(node), text)) {
       try { node.textContent = text; } catch (e) { /* ignore */ }
     }
     try {
@@ -971,24 +1341,7 @@
       node.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
     } catch (e) { /* ignore */ }
   }
-  function stripTags(s) { return String(s || '').replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ''); }
-  // UEditor 官方 API:能同步编辑器内部状态(提交时才带得走)
-  function tryUE(win, text, need) {
-    try {
-      const UE = win && win.UE;
-      if (!UE || !UE.instants) return false;
-      return Object.keys(UE.instants).some((k) => {
-        const ed = UE.instants[k];
-        if (!ed || typeof ed.setContent !== 'function') return false;
-        if (typeof ed.getContent === 'function') {
-          const cur = stripTags(ed.getContent());
-          if (cur.length >= need(text) && cur.indexOf(text.slice(0, 6)) >= 0) return true;  // 已经写好了
-        }
-        ed.setContent(text);
-        return typeof ed.getContent === 'function' && stripTags(ed.getContent()).length >= need(text);
-      });
-    } catch (e) { return false; }
-  }
+
   function setPlain(t, val) {
     try {
       t.node.value = val;
@@ -996,72 +1349,730 @@
       t.node.dispatchEvent(new Event('change', { bubbles: true }));
       t.node.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
     } catch (e) { /* ignore */ }
-    return textValueOf(t.node).length >= Math.min(6, val.length);
+    return isTextMatched(t.node.value, val);
   }
-  function fillTextAnswer(el, answerArr, win) {
-    const texts = (answerArr || []).map((a) => cl(clean(String(a == null ? '' : a)).replace(/^第.空[:：]?/, ''))).filter(Boolean);
+
+  function readSlotValue(slot) {
+    try {
+      if (!slot) return '';
+      if (slot.kind === 'ue') {
+        return (slot.editor && typeof slot.editor.getContent === 'function')
+          ? stripTags(slot.editor.getContent())
+          : '';
+      }
+      if (slot.kind === 'rich') {
+        return textValueOf(slot.node);
+      }
+      if (slot.kind === 'plain') {
+        return stripTags(slot.node && slot.node.value);
+      }
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  function writeSlotValue(slot, text) {
+    try {
+      if (!slot) return false;
+      if (slot.kind === 'ue') {
+        if (!slot.editor || typeof slot.editor.setContent !== 'function') return false;
+        slot.editor.setContent(text);
+        return isTextMatched(readSlotValue(slot), text);
+      }
+      if (slot.kind === 'rich') {
+        writeRich(slot, text);
+        return isTextMatched(readSlotValue(slot), text);
+      }
+      if (slot.kind === 'plain') {
+        return setPlain(slot, text);
+      }
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  function normalizeTextAnswers(answerArr, typeStr, slotCount) {
+    const cleaned = (answerArr || [])
+      .map((a) => cl(clean(String(a == null ? '' : a)).replace(/^第.空[:：]?/, '')).trim())
+      .filter(Boolean);
+    if (!cleaned.length) return [];
+    // 多空填空题：严禁拿第一个答案重复补齐空缺；答案数必须与空格数精确一致
+    if (slotCount > 1) {
+      if (cleaned.length === 1 && cleaned[0].includes('|')) {
+        const split = cleaned[0].split('|').map((s) => s.trim()).filter(Boolean);
+        return split;
+      }
+      return cleaned;
+    }
+    // 单空/简答题：若有多个片段，简答按换行合并，单空取整段
+    if (slotCount === 1 && cleaned.length > 1) {
+      return [typeStr === '2' ? cleaned.join(' ') : cleaned.join('\n')];
+    }
+    return cleaned;
+  }
+
+  function fillTextAnswer(el, answerArr, win, typeStr = '2', writeCtx = null) {
+    const slots = collectLogicalTextSlots(el, win);
+    if (!slots.length) return false;
+    const texts = normalizeTextAnswers(answerArr, String(typeStr), slots.length);
     if (!texts.length) return false;
-    const need = (t) => Math.min(6, t.length);
 
-    // ① UEditor 官方 API 最优先(能同步编辑器内部状态,提交时带得走)
-    if (tryUE(win, texts[0], need)) return true;
-
-    const { rich, plain } = collectTextTargets(el);
-
-    // ② 富文本容器注入(iframe body / contenteditable)
-    for (const t of rich) {
-      writeRich(t, texts[0]);
-      if (textValueOf(t.node).length >= need(texts[0])) return true;
+    // 多空题：必须答案数等于空格数，绝不重复第一个答案填充剩余空格，也不允许部分成功判定整题成功
+    if (slots.length > 1 && texts.length !== slots.length) {
+      log(`⚠ 多空题答案数量(${texts.length})与空格数量(${slots.length})不匹配，拒绝部分填写`, 'warn');
+      return false;
     }
 
-    // ③ 可见文本框:多空填空逐框填,单框填整段
-    const vis = plain.filter((t) => !t.hidden);
-    if (vis.length > 1 && texts.length > 1) {
-      let filled = 0;
-      vis.forEach((t, i) => { if (setPlain(t, texts[i] != null ? texts[i] : texts[0])) filled++; });
-      if (filled) return true;
-    }
-    for (const t of vis) {
-      if (setPlain(t, texts[0])) return true;
+    if (writeCtx) {
+      writeCtx.expectedTextSlots = texts.slice();
     }
 
-    // ④ 隐藏 textarea 兜底:只写值不算成功,必须 UE API 能回读确认
-    for (const t of plain.filter((x) => x.hidden)) {
-      setPlain(t, texts[0]);
-      try {
-        const name = t.node.getAttribute && t.node.getAttribute('name');
-        if (name && win && win.UE && typeof win.UE.getEditor === 'function') {
-          const ed = win.UE.getEditor(name);
-          if (ed && typeof ed.setContent === 'function') {
-            ed.setContent(texts[0]);
-            if (stripTags(ed.getContent && ed.getContent()).length >= need(texts[0])) return true;
+    let verifiedCount = 0;
+    for (let i = 0; i < slots.length; i++) {
+      const targetText = texts[i];
+      if (!targetText) return false;
+      const ok = writeSlotValue(slots[i], targetText);
+      if (ok && isTextMatched(readSlotValue(slots[i]), targetText)) {
+        verifiedCount++;
+      } else {
+        // 只要任意一空写入或回读失败，整题即判定失败
+        return false;
+      }
+    }
+    return verifiedCount === slots.length;
+  }
+
+  /**
+   * 独立答案回读验证：直接从 DOM / UEditor 验证答案确实已写入且状态正确。
+   * answeredCount 只能基于本函数返回 verified=true 累加，不盲信填写函数返回值。
+   */
+  function verifyQuestionAnswer(q, el, answerArr, win, writeCtx = null) {
+    if (!q || !el || !Array.isArray(answerArr) || !answerArr.length) {
+      return { verified: false, reason: 'missing_answer' };
+    }
+    const typeStr = String(q.type);
+    if (!SUPPORTED_QUESTION_TYPES.has(typeStr)) {
+      return { verified: false, reason: 'unknown_type' };
+    }
+    const $$ = (sel) => Array.from(el.querySelectorAll(sel));
+
+    switch (typeStr) {
+      case '0':
+      case '1': {
+        let expectedIdx = (writeCtx && Array.isArray(writeCtx.expectedChoiceIdx))
+          ? writeCtx.expectedChoiceIdx
+          : matchAnswer(answerArr, q.options);
+        if (!expectedIdx.length) return { verified: false, reason: 'no_option_match' };
+        if (typeStr === '0' && expectedIdx.length !== 1) expectedIdx = [expectedIdx[0]];
+        if (typeStr === '1') {
+          const needCount = expectedChoiceCount(answerArr, typeStr);
+          if (needCount > 0 && expectedIdx.length < needCount) {
+            return { verified: false, reason: 'partial_multi_choice' };
           }
         }
-      } catch (e) { /* ignore */ }
+        const expectedSet = new Set(expectedIdx);
+        const lis = $$('ul li');
+        if (lis.length) {
+          const liInputs = lis.map((li) => li.querySelector('input[type=radio], input[type=checkbox]'));
+          const hasAnyInput = liInputs.some(Boolean);
+          if (hasAnyInput) {
+            for (let i = 0; i < lis.length; i++) {
+              const inp = liInputs[i];
+              const want = expectedSet.has(i);
+              if (want && (!inp || !inp.checked)) return { verified: false, reason: 'option_not_checked' };
+              if (!want && inp && inp.checked) return { verified: false, reason: 'unexpected_option_checked' };
+            }
+            return { verified: true, reason: 'ok' };
+          }
+          // 无 input 控件时验证可见选中态类/aria-checked
+          for (const i of expectedIdx) {
+            if (!lis[i] || !hasVisualSelectionState(lis[i])) return { verified: false, reason: 'visual_state_unverified' };
+          }
+          return { verified: true, reason: 'ok' };
+        }
+        const inputs = $$('input[type=radio], input[type=checkbox]');
+        if (inputs.length) {
+          for (let i = 0; i < inputs.length; i++) {
+            const want = expectedSet.has(i);
+            if (want && !inputs[i].checked) return { verified: false, reason: 'input_not_checked' };
+            if (!want && inputs[i].checked) return { verified: false, reason: 'unexpected_input_checked' };
+          }
+          return { verified: true, reason: 'ok' };
+        }
+        const optEls = $$('.answerBg, .num_option, .after, .ans-opt');
+        if (optEls.length) {
+          for (const i of expectedIdx) {
+            if (!optEls[i] || !hasVisualSelectionState(optEls[i])) return { verified: false, reason: 'opt_state_unverified' };
+          }
+          return { verified: true, reason: 'ok' };
+        }
+        return { verified: false, reason: 'no_option_dom' };
+      }
+      case '3': {
+        const wantTrue = (writeCtx && typeof writeCtx.expectedJudgeTrue === 'boolean')
+          ? writeCtx.expectedJudgeTrue
+          : parseJudgeIntent(answerArr);
+        if (wantTrue === null) return { verified: false, reason: 'invalid_judge_answer' };
+        const normOpt = (t) => String(t || '').replace(/^[A-Ha-h][、.．:)\s]+/, '').trim();
+        const lis = $$('ul li');
+        const candidates = lis.length
+          ? lis
+          : Array.from(el.querySelectorAll('li, label, .option, div, span, a'))
+              .filter((n) => /^(正确|对|√|错误|错|×)$/.test(normOpt(clean(n.textContent))));
+        if (!candidates.length) return { verified: false, reason: 'no_judge_options' };
+        let targetVerified = false;
+        let oppositeChecked = false;
+        for (const node of candidates) {
+          const inp = node.querySelector ? node.querySelector('input[type=radio], input[type=checkbox], input') : null;
+          const val = inp ? String(inp.value).toLowerCase() : '';
+          const txt = normOpt(clean(node.textContent));
+          const isTrueNode = val === 'true' || /^(正确|对|√)$/.test(txt);
+          const isFalseNode = val === 'false' || /^(错误|错|×)$/.test(txt);
+          if (!isTrueNode && !isFalseNode) continue;
+          const isTarget = (wantTrue && isTrueNode) || (!wantTrue && isFalseNode);
+          const checked = inp ? !!inp.checked : hasVisualSelectionState(node);
+          if (isTarget && checked) targetVerified = true;
+          if (!isTarget && checked) oppositeChecked = true;
+        }
+        if (targetVerified && !oppositeChecked) return { verified: true, reason: 'ok' };
+        return { verified: false, reason: 'judge_not_verified' };
+      }
+      case '2':
+      case '4':
+      case '5':
+      case '6':
+      case '7':
+      case '9': {
+        const slots = collectLogicalTextSlots(el, win);
+        if (!slots.length) return { verified: false, reason: 'no_text_slots' };
+        const expectedTexts = (writeCtx && Array.isArray(writeCtx.expectedTextSlots))
+          ? writeCtx.expectedTextSlots
+          : normalizeTextAnswers(answerArr, typeStr, slots.length);
+        if (!expectedTexts.length) return { verified: false, reason: 'empty_text_answer' };
+        if (slots.length > 1 && expectedTexts.length !== slots.length) {
+          return { verified: false, reason: 'blank_count_mismatch' };
+        }
+        for (let i = 0; i < slots.length; i++) {
+          const actual = readSlotValue(slots[i]);
+          if (!isTextMatched(actual, expectedTexts[i])) {
+            return { verified: false, reason: `slot_${i}_mismatch` };
+          }
+        }
+        return { verified: true, reason: 'ok' };
+      }
+      default:
+        return { verified: false, reason: 'unknown_type' };
     }
-    return false;
   }
 
   function isVisible(el) {
-    const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2) return false;
-    const cs = el.ownerDocument.defaultView.getComputedStyle(el);
-    return cs.display !== 'none' && cs.visibility !== 'hidden';
+    if (!el) return false;
+    if (el.hidden) return false;
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
+    if (typeof el.getBoundingClientRect === 'function') {
+      const r = el.getBoundingClientRect();
+      if (!r || r.width < 2 || r.height < 2) return false;
+    }
+    try {
+      const view = el.ownerDocument && el.ownerDocument.defaultView;
+      if (view && typeof view.getComputedStyle === 'function') {
+        const cs = view.getComputedStyle(el);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) return false;
+      }
+    } catch (e) { /* ignore */ }
+    return true;
   }
 
-  function clickButtonByText(win, texts) {
-    const wanted = Array.from(texts || []).concat(ruleList('extraButtonTexts'));
-    const nodes = win.document.querySelectorAll('button, .btn, a, .el-button, .jb_btn, input[type=button], input[type=submit]');
-    for (const n of nodes) {
-      const t = (n.textContent || n.value || '').trim();
-      for (const kw of wanted) {
-        if (t && (t === kw || t.includes(kw))) {
-          try { n.click(); } catch (e) { /* ignore */ }
-          return true;
-        }
+  /* ==================== 统一自动提交许可机制 ==================== */
+  // 私有 WeakMap 元数据表：仅 evaluateAutoSubmit 颁发的原始对象实例有效，彻底免疫原型链与 Proxy 伪造
+  const CLAIM_META = new WeakMap();
+  const SUBMITTED_STORE_KEY = Symbol.for('cx.studywhale.submittedRoots');
+  const ALLOWED_ENTRY_TYPES = new Set(['work', 'popup', 'topLevel', 'homework']);
+  const SUPPORTED_QUESTION_TYPES = new Set(['0', '1', '2', '3', '4', '5', '6', '7', '9']);
+
+  function recordPolicyAudit(summary, decision) { return decision; }
+
+  function getSubmittedMap(win) {
+    const host = win || (typeof window !== 'undefined' ? window : null);
+    if (!host) return null;
+    try {
+      if (!host[SUBMITTED_STORE_KEY]) {
+        Object.defineProperty(host, SUBMITTED_STORE_KEY, {
+          value: new WeakMap(),
+          enumerable: false,
+          configurable: false,
+          writable: false
+        });
       }
+      return host[SUBMITTED_STORE_KEY];
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function computeQuizFingerprint(root) {
+    if (!root) return '';
+    try {
+      const text = String(root.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 600);
+      let imgs = '';
+      if (typeof root.querySelectorAll === 'function') {
+        imgs = Array.from(root.querySelectorAll('img'))
+          .map((im) => String((im.getAttribute && (im.getAttribute('src') || im.getAttribute('alt'))) || im.src || '').trim())
+          .filter(Boolean)
+          .slice(0, 12)
+          .join('|');
+      }
+      const optCount = typeof root.querySelectorAll === 'function'
+        ? root.querySelectorAll('input[type=radio], input[type=checkbox], li').length
+        : 0;
+      return `${text}#img:${imgs}#opt:${optCount}`;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function markRootSubmitted(win, root, fingerprint) {
+    if (!root) return;
+    const map = getSubmittedMap(win);
+    const fp = fingerprint || computeQuizFingerprint(root);
+    if (map) {
+      try { map.set(root, { at: Date.now(), fingerprint: fp }); } catch (e) {}
+    }
+    try { root.__cxHandledAt = Date.now(); } catch (e) {}
+  }
+
+  function wasRootSubmitted(win, root) {
+    if (!root) return false;
+    const map = getSubmittedMap(win);
+    if (!map || !map.has(root)) return false;
+    const rec = map.get(root);
+    if (!rec) return false;
+    // 若同一弹窗挂载节点被原地替换为全新题目（内容指纹不同），允许重新作答
+    if (rec.fingerprint) {
+      const nowFp = computeQuizFingerprint(root);
+      if (nowFp && nowFp !== rec.fingerprint) return false;
+    }
+    return true;
+  }
+
+  function filterOuterElements(els) {
+    const arr = Array.from(new Set((els || []).filter(Boolean)));
+    return arr.filter((el) => !arr.some((other) => other !== el && typeof other.contains === 'function' && other.contains(el)));
+  }
+
+  function isNonNegativeInt(v) {
+    return typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v >= 0;
+  }
+
+  function isFiniteUnitNumber(v) {
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+  }
+
+  function rejectSubmit(reason, message, accuracy) {
+    const safeAcc = (typeof accuracy === 'number' && Number.isFinite(accuracy))
+      ? Math.max(0, Math.min(1, accuracy))
+      : 0;
+    return Object.freeze({
+      allowSubmit: false,
+      reason,
+      message,
+      accuracy: safeAcc
+    });
+  }
+
+  /**
+   * 统一自动提交裁决函数（所有答题入口共用）。
+   * 原则：不确定时不提交；任何字段缺失、非法数字、NaN、Infinity、负数、越界、
+   * 未解析、未验证、未知题型、未解密字体或低置信度一律拒绝提交。
+   */
+  function evaluateAutoSubmit(summary, config, ctx) {
+    const finish = (decision) => recordPolicyAudit(summary, decision);
+    if (!summary || typeof summary !== 'object' || Array.isArray(summary)) {
+      return finish(rejectSubmit('invalid_input', '提交汇总信息缺失或格式非法，禁止自动提交', 0));
+    }
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      return finish(rejectSubmit('invalid_input', '配置对象缺失或格式非法，禁止自动提交', 0));
+    }
+
+    const {
+      entryType,
+      totalCount,
+      parsedCount,
+      answeredCount,
+      confidenceSum,
+      hasUnresolvedEncryption,
+      unknownTypeCount = 0,
+      unverifiedCount = 0
+    } = summary;
+
+    if (typeof entryType !== 'string' || !ALLOWED_ENTRY_TYPES.has(entryType)) {
+      return finish(rejectSubmit('invalid_input', '答题入口类型非法，禁止自动提交', 0));
+    }
+    if (typeof config.autoSubmit !== 'boolean') {
+      return finish(rejectSubmit('invalid_input', '自动提交开关类型非法，禁止自动提交', 0));
+    }
+    if (!isFiniteUnitNumber(config.minAccuracy)) {
+      return finish(rejectSubmit('invalid_input', '置信度门槛配置非法，禁止自动提交', 0));
+    }
+    if (typeof hasUnresolvedEncryption !== 'boolean') {
+      return finish(rejectSubmit('invalid_input', '字体加密状态缺失或非法，禁止自动提交', 0));
+    }
+    if (!isNonNegativeInt(totalCount) || totalCount <= 0) {
+      return finish(rejectSubmit('invalid_input', '题目总数无效（必须为正整数），禁止自动提交', 0));
+    }
+    if (!isNonNegativeInt(parsedCount) || parsedCount > totalCount) {
+      return finish(rejectSubmit('invalid_input', '已解析题数非法或越界，禁止自动提交', 0));
+    }
+    if (!isNonNegativeInt(answeredCount) || answeredCount > parsedCount || answeredCount > totalCount) {
+      return finish(rejectSubmit('invalid_input', '已验证作答题数非法或越界，禁止自动提交', 0));
+    }
+    if (!isNonNegativeInt(unknownTypeCount) || unknownTypeCount > parsedCount) {
+      return finish(rejectSubmit('invalid_input', '未知题型计数非法或越界，禁止自动提交', 0));
+    }
+    if (!isNonNegativeInt(unverifiedCount) || unverifiedCount > parsedCount) {
+      return finish(rejectSubmit('invalid_input', '未验证题数非法或越界，禁止自动提交', 0));
+    }
+    if (typeof confidenceSum !== 'number' || !Number.isFinite(confidenceSum) || confidenceSum < 0) {
+      return finish(rejectSubmit('invalid_input', '置信度总和非法（缺失/NaN/Infinity/负数），禁止自动提交', 0));
+    }
+    // 浮点累加误差容忍 1e-6，超过已验证题数或总题数视为越界
+    if (confidenceSum > answeredCount + 1e-6 || confidenceSum > totalCount + 1e-6) {
+      return finish(rejectSubmit('invalid_input', '置信度总和越界（超过已验证作答题数），禁止自动提交', 0));
+    }
+
+    const rawAccuracy = confidenceSum / totalCount;
+    if (!Number.isFinite(rawAccuracy) || rawAccuracy < 0 || rawAccuracy > 1 + 1e-6) {
+      return finish(rejectSubmit('invalid_input', '计算出的平均置信度非法，禁止自动提交', 0));
+    }
+    const accuracy = Math.max(0, Math.min(1, rawAccuracy));
+
+    // 独立作业页始终不自动交卷
+    if (entryType === 'homework') {
+      return finish(rejectSubmit('homework_manual_only', '独立作业页不自动交卷，请人工检查后手动提交', accuracy));
+    }
+    // 自动提交开关检查
+    if (config.autoSubmit !== true) {
+      return finish(rejectSubmit('auto_submit_disabled', '自动提交开关已关闭，暂存不提交', accuracy));
+    }
+    // 字体加密完整性检查
+    if (hasUnresolvedEncryption) {
+      return finish(rejectSubmit('unresolved_font_encryption', '存在未解密的字体加密内容，禁止自动提交', accuracy));
+    }
+    // 未知题型检查
+    if (unknownTypeCount > 0) {
+      return finish(rejectSubmit('unknown_question_type', `存在 ${unknownTypeCount} 道未知或不支持的题型，禁止自动提交`, accuracy));
+    }
+    // 题目解析完整性检查（例如 10 题只解析成功 1 题必须禁止自动提交）
+    if (parsedCount < totalCount) {
+      return finish(rejectSubmit('incomplete_parse', `题目解析不完整（${parsedCount}/${totalCount}），禁止自动提交`, accuracy));
+    }
+    // 题目作答及回读验证完整性检查
+    if (unverifiedCount > 0 || answeredCount < totalCount) {
+      return finish(rejectSubmit('incomplete_answer', `题目未全部作答并验证通过（${answeredCount}/${totalCount}），禁止自动提交`, accuracy));
+    }
+    // 置信度门槛检查（分母恒为 totalCount）
+    if (accuracy + 1e-9 < config.minAccuracy) {
+      return finish(rejectSubmit(
+        'low_confidence',
+        `预估正确率 ${Math.round(accuracy * 100)}% 低于门槛 ${Math.round(config.minAccuracy * 100)}%，暂存不提交`,
+        accuracy
+      ));
+    }
+
+    const approved = Object.freeze({
+      allowSubmit: true,
+      reason: 'approved',
+      message: `满足自动提交条件（${answeredCount}/${totalCount} 题已验证，置信度 ${Math.round(accuracy * 100)}%）`,
+      accuracy
+    });
+    const boundRoot = ctx && ctx.root ? ctx.root : null;
+    CLAIM_META.set(approved, {
+      state: 'ISSUED',
+      entryType,
+      ctrl: (ctx && ctx.ctrl) || activeCtrl || null,
+      configVersion,
+      win: (ctx && ctx.win) || null,
+      root: boundRoot,
+      fingerprint: (ctx && typeof ctx.fingerprint === 'string')
+        ? ctx.fingerprint
+        : (boundRoot ? computeQuizFingerprint(boundRoot) : null)
+    });
+    return finish(approved);
+  }
+
+  function isApprovedSubmitDecision(decision) {
+    if (!decision || typeof decision !== 'object' || decision.allowSubmit !== true) return false;
+    const meta = CLAIM_META.get(decision);
+    return !!(meta && meta.state !== 'DONE');
+  }
+
+  /* ==================== 按钮分类处理（严禁通用匹配绕过提交许可） ==================== */
+  const BUTTON_SELECTOR = 'button, .btn, a, .el-button, .jb_btn, input[type=button], input[type=submit]';
+  const SUBMIT_KEYWORD_GUARD = ['提交', '交卷', '确认提交', '提交答案', '完成答题', '立即交卷'];
+  const CONFIRM_KEYWORD_GUARD = ['确定', '确认'];
+
+  function isInsideHelperPanel(node) {
+    let cur = node;
+    while (cur) {
+      if (cur.id === 'cx-panel' || cur.id === 'cxCfgPanel') return true;
+      cur = cur.parentElement;
     }
     return false;
+  }
+
+  function isNodeDisabled(node) {
+    if (!node) return true;
+    if (node.disabled === true) return true;
+    if (typeof node.getAttribute === 'function') {
+      if (node.getAttribute('disabled') !== null) return true;
+      if (String(node.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return true;
+    }
+    return false;
+  }
+
+  function isClickableButton(node, scopeRoot) {
+    if (!node) return false;
+    if (isNodeDisabled(node)) return false;
+    // 沿祖先校验最近原生交互控件是否被禁用（防止 <button disabled><span class="btn">提交</span></button> 绕过）
+    let anc = node.parentElement;
+    while (anc) {
+      const tag = String(anc.tagName || '').toUpperCase();
+      if (tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || (anc.getAttribute && anc.getAttribute('role') === 'button')) {
+        if (isNodeDisabled(anc)) return false;
+        if (scopeRoot && typeof scopeRoot.contains === 'function' && !scopeRoot.contains(anc)) return false;
+        break;
+      }
+      if (scopeRoot && anc === scopeRoot) break;
+      anc = anc.parentElement;
+    }
+    if (isInsideHelperPanel(node)) return false;
+    return isVisible(node);
+  }
+
+  function getButtonLabel(node) {
+    return String((node && (node.textContent || node.value)) || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function containsAnyKeyword(text, keywords) {
+    if (!text || !keywords || !keywords.length) return false;
+    return keywords.some((kw) => kw && text.includes(kw));
+  }
+
+  function findActionButton(win, scope, { exactTexts = [], partialTexts = [], excludeTexts = [], scopeOnly = false } = {}) {
+    if (!win) return null;
+    let doc = null;
+    try { doc = win.document; } catch (e) { return null; }
+    if (!doc) return null;
+    const roots = [];
+    if (scope && typeof scope.querySelectorAll === 'function') roots.push(scope);
+    if (!scopeOnly && (!scope || scope !== doc)) roots.push(doc);
+
+    const cleanExact = exactTexts.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim());
+    const cleanPartial = partialTexts.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim());
+
+    for (const root of roots) {
+      let nodes;
+      try { nodes = Array.from(root.querySelectorAll(BUTTON_SELECTOR)); } catch (e) { continue; }
+      const candidates = [];
+      for (const n of nodes) {
+        try {
+          if (!isClickableButton(n, scopeOnly ? root : null)) continue;
+          const label = getButtonLabel(n);
+          if (!label || label.length > 20) continue;
+          if (containsAnyKeyword(label, excludeTexts)) continue;
+          candidates.push({ node: n, label });
+        } catch (e) { /* 跳过已卸载/异常节点 */ }
+      }
+      // 第一轮：精确文案优先
+      for (const kw of cleanExact) {
+        const hit = candidates.find((c) => c.label === kw);
+        if (hit) return hit.node;
+      }
+      // 第二轮：受控包含匹配
+      for (const kw of cleanPartial) {
+        const hit = candidates.find((c) => c.label.length <= 16 && c.label.includes(kw));
+        if (hit) return hit.node;
+      }
+    }
+    return null;
+  }
+
+  function clickNodeAttempt(node) {
+    if (!node) return { found: false, attempted: false, ok: false };
+    try {
+      node.click();
+      return { found: true, attempted: true, ok: true };
+    } catch (e) {
+      // 点击动作已发出但页面 onclick 抛错：记为 attempted=true 防止重复点击
+      return { found: true, attempted: true, ok: false };
+    }
+  }
+
+  function clickNodeSafely(node) {
+    return clickNodeAttempt(node).ok;
+  }
+
+  // 1) 继续类按钮：严禁匹配提交/交卷/确定/确认
+  function clickContinueButton(win, scope, opts = {}) {
+    const exclude = SUBMIT_KEYWORD_GUARD.concat(CONFIRM_KEYWORD_GUARD, ['删除', '重置', '退出', '取消', '关闭']);
+    const safeExtra = ruleList('extraButtonTexts').filter((t) => !containsAnyKeyword(t, exclude) && !/知道|好的/.test(t));
+    const btn = findActionButton(win, scope, {
+      exactTexts: ['继续学习', '继续观看', '继续播放', '点击继续', '开始学习', '继续'].concat(safeExtra),
+      partialTexts: ['继续学习', '继续观看', '继续播放', '点击继续'],
+      excludeTexts: exclude,
+      scopeOnly: !!opts.scopeOnly
+    });
+    return clickNodeSafely(btn);
+  }
+
+  // 2) 关闭类按钮：严禁匹配提交/交卷/确定/确认/继续，且剔除「取消/暂不提交」防提交后误撤单
+  function clickCloseButton(win, scope, opts = {}) {
+    const exclude = SUBMIT_KEYWORD_GUARD.concat(CONFIRM_KEYWORD_GUARD, ['继续', '下一题', '取消', '暂不提交']);
+    const btn = findActionButton(win, scope, {
+      exactTexts: ['关闭', '我知道了', '知道了', '稍后再说'],
+      partialTexts: ['我知道了', '关闭'],
+      excludeTexts: exclude,
+      scopeOnly: !!opts.scopeOnly
+    });
+    return clickNodeSafely(btn);
+  }
+
+  // 3) 确认类按钮：涉及提交确认时必须持有合法通过的 decision；非提交确认必须显式授权
+  function clickConfirmButton(win, scope, opts = {}) {
+    const forSubmit = opts.forSubmit === true;
+    if (forSubmit) {
+      if (!isApprovedSubmitDecision(opts.decision)) {
+        log('⛔ 拒绝点击提交确认按钮：未通过自动提交许可校验', 'warn');
+        return false;
+      }
+    } else if (opts.allowNonSubmitConfirm !== true) {
+      log('⛔ 拒绝点击未授权的确认按钮', 'warn');
+      return false;
+    }
+    const exclude = forSubmit
+      ? ['暂存', '不提交', '取消', '关闭']
+      : SUBMIT_KEYWORD_GUARD.concat(['暂存', '取消', '关闭']);
+    const btn = findActionButton(win, scope, {
+      exactTexts: ['确定', '确认', '好的'],
+      partialTexts: [],
+      excludeTexts: exclude,
+      scopeOnly: !!opts.scopeOnly
+    });
+    return clickNodeSafely(btn);
+  }
+
+  function findSubmitButton(win, scope, opts = {}) {
+    const extraSubmit = ruleList('extraSubmitTexts').filter((t) => !containsAnyKeyword(t, ['暂存', '保存', '不提交', '取消', '关闭', '继续']));
+    return findActionButton(win, scope, {
+      exactTexts: ['交卷', '提交', '确认提交', '提交答案', '完成答题', '立即交卷'].concat(extraSubmit),
+      partialTexts: ['确认提交', '提交答案', '立即交卷', '提交'],
+      excludeTexts: ['暂存', '保存', '不提交', '取消', '关闭', '继续', '回看'],
+      scopeOnly: !!opts.scopeOnly
+    });
+  }
+
+  // 4) 提交类按钮：强制校验 evaluateAutoSubmit 颁发的私有许可令牌，绝不混入 extraButtonTexts
+  function clickSubmitButton(win, scope, decision, opts = {}) {
+    if (!isApprovedSubmitDecision(decision)) {
+      log('⛔ 拒绝点击提交按钮：未通过自动提交许可校验', 'warn');
+      return false;
+    }
+    return clickNodeSafely(findSubmitButton(win, scope, opts));
+  }
+
+  // 唯一受控提交执行器：强制一次性消费、TOCTOU 复检、不可逆提交点隔离与确认异常兜底
+  async function executeApprovedSubmit(win, scope, decision, opts = {}) {
+    const outStatus = opts && opts.outStatus && typeof opts.outStatus === 'object' ? opts.outStatus : null;
+    const setOut = (patch) => { if (outStatus) Object.assign(outStatus, patch); };
+    const meta = (decision && typeof decision === 'object') ? CLAIM_META.get(decision) : null;
+    if (!meta || decision.allowSubmit !== true || meta.state !== 'ISSUED') {
+      setOut({ attempted: false, confirmed: false, rejectedByGuard: true });
+      log('⛔ 拒绝执行提交：许可无效、伪造或已被消费', 'warn');
+      return false;
+    }
+
+    // 原子抢占消费权，彻底杜绝并发或重放
+    meta.state = 'EXECUTING';
+    try {
+      // TOCTOU 二次上下文校验：防止异步延迟期间撤销 autoSubmit、暂停、销毁、换题或任务取消
+      if ((meta.ctrl && meta.ctrl.disposed) || !isCtrlAlive(meta.ctrl)) {
+        setOut({ attempted: false, confirmed: false, rejectedByGuard: true });
+        log('⛔ 拒绝执行提交：控制器已销毁（过期 Claim）', 'warn');
+        return false;
+      }
+      if (PAUSED || CONFIG.autoSubmit !== true || meta.configVersion !== configVersion) {
+        setOut({ attempted: false, confirmed: false, rejectedByGuard: true });
+        log('⛔ 拒绝执行提交：配置已变更、已暂停或已关闭自动提交（过期 Claim）', 'warn');
+        return false;
+      }
+      if (opts.taskState && opts.taskState.cancelled) {
+        setOut({ attempted: false, confirmed: false, rejectedByGuard: true });
+        log('⛔ 拒绝执行提交：所属视频/章节任务已结束（孤儿协程拦截）', 'warn');
+        return false;
+      }
+      const targetRoot = meta.root || scope || null;
+      if (targetRoot) {
+        if (!isNodeConnected(targetRoot)) {
+          setOut({ attempted: false, confirmed: false, rejectedByGuard: true });
+          log('⛔ 拒绝执行提交：目标题目容器已脱离文档', 'warn');
+          return false;
+        }
+        if (meta.fingerprint) {
+          const curFp = computeQuizFingerprint(targetRoot);
+          if (curFp && curFp !== meta.fingerprint) {
+            setOut({ attempted: false, confirmed: false, rejectedByGuard: true });
+            log('⛔ 拒绝执行提交：题目容器内容已变更（疑似同节点换题）', 'warn');
+            return false;
+          }
+        }
+      }
+
+      let attempted = false;
+      if (opts.allowGlobalHooks === true && win) {
+        if (typeof win.btnBlueSubmit === 'function') {
+          attempted = true;
+          try { win.btnBlueSubmit(); } catch (e) {
+            log('⚠ btnBlueSubmit 抛出异常，已按不可逆提交处理，禁止回退二次点击', 'warn');
+          }
+        } else if (typeof win.submitWork === 'function') {
+          attempted = true;
+          try { win.submitWork(); } catch (e) {
+            log('⚠ submitWork 抛出异常，已按不可逆提交处理，禁止回退二次点击', 'warn');
+          }
+        }
+      }
+      if (!attempted) {
+        const btn = findSubmitButton(win, scope, { scopeOnly: !!opts.scopeOnly });
+        const clickRes = clickNodeAttempt(btn);
+        attempted = clickRes.attempted;
+      }
+
+      if (!attempted) {
+        setOut({ attempted: false, confirmed: false, rejectedByGuard: false });
+        return false;
+      }
+
+      // 不可逆点达成：先落盘已提交去重标记，再执行确认，绝不因确认异常回滚状态
+      if (targetRoot) markRootSubmitted(win, targetRoot, meta.fingerprint);
+
+      let confirmed = false;
+      try {
+        if (opts.waitAfterSubmitSec > 0) {
+          await sleepCancelable(opts.waitAfterSubmitSec, meta.ctrl, () => !!(opts.taskState && opts.taskState.cancelled));
+        }
+        if (opts.confirmAfterSubmit === true) {
+          confirmed = clickConfirmButton(win, scope, { forSubmit: true, decision, scopeOnly: !!opts.scopeOnly });
+        }
+        if (opts.allowGlobalHooks === true && win) {
+          try { if (typeof win.submitCheckTimes === 'function') win.submitCheckTimes(); } catch (e) { /* ignore */ }
+        }
+      } catch (e) {
+        log('⚠ 提交后确认阶段异常（主提交已发出，保留已提交态）: ' + (e && e.message || e), 'warn');
+      }
+
+      setOut({ attempted: true, confirmed, rejectedByGuard: false });
+      return true;
+    } finally {
+      meta.state = 'DONE';
+    }
   }
 
   /* ==================== 字体加密解密(Canvas 字形对比法) ==================== */
@@ -1129,7 +2140,11 @@
     const els = Array.from(win.document.querySelectorAll('.font-cxsecret'));
     if (!els.length) return false;
     const targets = new Set();
-    els.forEach((el) => { for (const ch of String(el.textContent || '')) targets.add(ch); });
+    els.forEach((el) => {
+      for (const ch of String(el.textContent || '')) {
+        if (ch.trim()) targets.add(ch);
+      }
+    });
     if (!targets.size) return false;
     const tHashes = new Map();
     for (const ch of targets) {
@@ -1139,6 +2154,7 @@
     log(`🔓 字体解密: ${tHashes.size} 个乱码字符,正在对比常用字字形...`, 'info');
     const resolved = new Map();
     const start = Date.now();
+    let timedOut = false;
     outer:
     for (let ci = 0; ci < COMMON_CHARS.length; ci++) {
       const ch = COMMON_CHARS[ci];
@@ -1151,21 +2167,54 @@
           }
         }
       }
-      if (Date.now() - start > 10000) { log('字体解密超时,部分字符可能未映射', 'warn'); break; }
+      if (Date.now() - start > 10000) {
+        timedOut = true;
+        log('字体解密超时,保留未完全解密元素的加密标记', 'warn');
+        break;
+      }
     }
     if (!resolved.size) { log('字体解密未能匹配(可能含非常用字),跳过自动作答', 'warn'); return false; }
+    let fullyDecodedEls = 0;
     els.forEach((el) => {
-      let text = String(el.textContent || '');
+      const orig = String(el.textContent || '');
+      let allResolved = !timedOut;
+      if (allResolved) {
+        for (const ch of orig) {
+          if (ch.trim() && !resolved.has(ch)) {
+            allResolved = false;
+            break;
+          }
+        }
+      }
+      let text = orig;
       for (const [t, r] of resolved) text = text.split(t).join(r);
       el.textContent = text;
-      el.classList.remove('font-cxsecret');
+      // 仅在该元素全部非空白加密字符均已成功还原时才移除 .font-cxsecret，防止乱码击穿门禁
+      if (allResolved) {
+        el.classList.remove('font-cxsecret');
+        fullyDecodedEls++;
+      }
     });
-    log(`🔓 字体解密完成,还原 ${resolved.size} 个字符`, 'ok');
-    return true;
+    const allDone = !timedOut && fullyDecodedEls === els.length;
+    log(`🔓 字体解密${allDone ? '完成' : '部分完成'},还原 ${resolved.size}/${tHashes.size} 个字符`, allDone ? 'ok' : 'warn');
+    return allDone;
   }
 
   /* ==================== 视频弹题处理 ==================== */
-  const QUIZ_SELECTORS = ['.TiMu', '.topic-item', '.ans-videoquiz', '.ans-topic', '#subtitle .TiMu', '.el-dialog .TiMu', '.popContent .TiMu', '.maskDiv .TiMu'].concat(ruleList('extraQuizSelectors'));
+  // 外层弹窗容器优先于内层 .TiMu，避免先标记内层后 2 秒内降级到外层重复提交
+  const POPUP_ROOT_SELECTORS = ['.ans-videoquiz', '.ans-topic', '.el-dialog', '.popContent', '.maskDiv'];
+  const QUIZ_SELECTORS = ['.ans-videoquiz', '.ans-topic', '#subtitle .TiMu', '.el-dialog .TiMu', '.popContent .TiMu', '.maskDiv .TiMu', '.TiMu', '.topic-item'].concat(ruleList('extraQuizSelectors'));
+
+  function normalizeQuizRoot(el) {
+    if (!el) return null;
+    for (const sel of POPUP_ROOT_SELECTORS) {
+      try {
+        const anc = typeof el.closest === 'function' ? el.closest(sel) : null;
+        if (anc && isVisible(anc)) return anc;
+      } catch (e) { /* ignore */ }
+    }
+    return el;
+  }
 
   // 启发式:找"题干特征 + 2~8 个选项控件"的可见容器
   function heuristicFindQuiz(win) {
@@ -1175,6 +2224,7 @@
     try { nodes = win.document.querySelectorAll('div, section, form, fieldset, ul'); } catch (e) { return null; }
     for (const el of nodes) {
       if (!isVisible(el)) continue;
+      if (isRootBlockedByHistory(win, el)) continue;
       const t = String(el.textContent || '').trim();
       if (t.length < 8 || t.length > 900) continue;
       const nInputs = el.querySelectorAll('input[type=radio], input[type=checkbox]').length;
@@ -1205,112 +2255,269 @@
     } catch (e) { return null; }
   }
 
-  // 启发式作答:判断题按语义点击,选择题按索引点击
-  function setHeuristicAnswer(answerArr, q, el) {
+  // 启发式作答:判断题按语义点击,选择题按索引点击（修复双击反选与空命中误判）
+  function setHeuristicAnswer(answerArr, q, el, writeCtx) {
     try {
-      if (String(q.type) === '3') {
-        const ans = String(answerArr[0] || '');
-        let wantTrue = /正确|对|√|True|true|T|是/.test(ans);
-        let wantFalse = /错误|错|×|False|false|F|否/.test(ans);
-        if (!wantTrue && !wantFalse) return false;
+      if (!q || !el || !Array.isArray(answerArr) || !answerArr.length) return false;
+      const typeStr = String(q.type);
+      if (!SUPPORTED_QUESTION_TYPES.has(typeStr)) return false;
+      if (typeStr === '3') {
+        let wantTrue = parseJudgeIntent(answerArr);
+        if (wantTrue === null) return false;
         // 拟人:按配置概率故意答错(真人不会全对)
         if (CONFIG.deliberateErrorRate > 0 && Math.random() < CONFIG.deliberateErrorRate) {
-          const t = wantTrue; wantTrue = wantFalse; wantFalse = t;
+          wantTrue = !wantTrue;
           log('🎭 拟人模式:本题故意答错(配置概率)', 'info');
         }
+        if (writeCtx) writeCtx.expectedJudgeTrue = wantTrue;
+        clearCurrent(el);
         const normOpt = (t) => String(t).replace(/^[A-Ha-h][、.．:)\s]+/, '').trim();
         const nodes = Array.from(el.querySelectorAll('li, label, .option, div, span, a'))
           .filter((n) => /^(正确|对|√|错误|错|×)$/.test(normOpt(clean(n.textContent))));
+        let clicked = false;
         for (const n of nodes) {
           const t = normOpt(clean(n.textContent));
           const isTrueOpt = /^(正确|对|√)$/.test(t);
-          if ((wantTrue && isTrueOpt) || (wantFalse && !isTrueOpt)) {
-            try { const inp = n.querySelector('input'); if (inp) inp.click(); } catch (e) { /* ignore */ }
-            try { n.click(); } catch (e) { /* ignore */ }
+          if ((wantTrue && isTrueOpt) || (!wantTrue && !isTrueOpt)) {
+            const inp = n.querySelector ? n.querySelector('input[type=radio], input[type=checkbox], input') : null;
+            if (selectOptionContainer(n, inp)) clicked = true;
           }
         }
-        return nodes.length > 0;
+        return clicked;
       }
-      let idx = matchAnswer(answerArr, q.options || []);
-      if (!idx.length) return false;
-      // 拟人:单选按配置概率故意点一个错误选项
-      if (CONFIG.deliberateErrorRate > 0 && Math.random() < CONFIG.deliberateErrorRate && (q.options || []).length > 1) {
-        const wrongIdx = [];
-        for (let i = 0; i < q.options.length; i++) if (!idx.includes(i)) wrongIdx.push(i);
-        if (wrongIdx.length) {
-          idx = [wrongIdx[Math.floor(Math.random() * wrongIdx.length)]];
-          log('🎭 拟人模式:本题故意答错(配置概率)', 'info');
+      if (typeStr === '0' || typeStr === '1') {
+        let idx = matchAnswer(answerArr, q.options || []);
+        if (!idx.length) return false;
+        const needCount = expectedChoiceCount(answerArr, typeStr);
+        if (typeStr === '0' && idx.length > 1) idx = [idx[0]];
+        if (typeStr === '1' && needCount > 0 && idx.length < needCount) return false;
+        // 拟人:单选按配置概率故意点一个错误选项
+        if (typeStr === '0' && CONFIG.deliberateErrorRate > 0 && Math.random() < CONFIG.deliberateErrorRate && (q.options || []).length > 1) {
+          const wrongIdx = [];
+          for (let i = 0; i < q.options.length; i++) if (!idx.includes(i)) wrongIdx.push(i);
+          if (wrongIdx.length) {
+            idx = [wrongIdx[Math.floor(Math.random() * wrongIdx.length)]];
+            log('🎭 拟人模式:本题故意答错(配置概率)', 'info');
+          }
         }
+        if (writeCtx) writeCtx.expectedChoiceIdx = idx.slice();
+        clearCurrent(el);
+        const lis = Array.from(el.querySelectorAll('li'));
+        if (!lis.length) return false;
+        let allOk = true;
+        for (const i of idx) {
+          const li = lis[i];
+          if (!li) { allOk = false; continue; }
+          const inp = li.querySelector('input[type=radio], input[type=checkbox], input');
+          if (!selectOptionContainer(li, inp)) allOk = false;
+        }
+        return allOk;
       }
-      const lis = Array.from(el.querySelectorAll('li'));
-      if (!lis.length) return false;
-      lis.forEach((li, i) => {
-        if (idx.includes(i)) {
-          try { const inp = li.querySelector('input'); if (inp) inp.click(); } catch (e) { /* ignore */ }
-          try { li.click(); } catch (e) { /* ignore */ }
-        }
-      });
-      return true;
+      return fillTextAnswer(el, answerArr, el.ownerDocument && el.ownerDocument.defaultView, typeStr, writeCtx);
     } catch (e) { return false; }
   }
 
   // 弹题"已处理"标记有效期:60 秒后过期,支持"答错→回看→重弹"场景的重新作答
   function wasHandledRecently(el) {
-    return !!el.__cxHandledAt && (Date.now() - el.__cxHandledAt < 60000);
+    return !!(el && el.__cxHandledAt && (Date.now() - el.__cxHandledAt < 60000));
   }
 
-  async function tryPopupQuiz(wins, player) {
-    for (const win of wins) {
-      if (!win || !win.document) continue;
-      let container = null;
-      for (const sel of QUIZ_SELECTORS) {
-        let els;
-        try { els = win.document.querySelectorAll(sel); } catch (e) { continue; }
-        for (const el of els) {
-          if (wasHandledRecently(el)) continue;
-          if (isVisible(el)) { container = el; break; }
-        }
-        if (container) break;
+  function hasHandledOrSubmittedDescendant(win, root) {
+    if (!root || !root.children) return false;
+    const stack = Array.from(root.children);
+    let visited = 0;
+    while (stack.length && visited < 400) {
+      const node = stack.pop();
+      visited++;
+      if (!node) continue;
+      if (wasHandledRecently(node) || wasRootSubmitted(win, node)) return true;
+      if (node.children && node.children.length) {
+        for (let i = 0; i < node.children.length; i++) stack.push(node.children[i]);
       }
-      if (!container) container = heuristicFindQuiz(win);
-      if (!container || wasHandledRecently(container)) continue;
-      container.__cxHandledAt = Date.now();
-      if (!CONFIG.autoWork) {
-        log('检测到弹题，但自动答题已关闭，不自动作答（请手动处理）', 'warn');
-        return true;
-      }
-      let q = extractQuizQuestion(container);
-      const fromHeuristic = !q || !q.question;
-      if (fromHeuristic) q = extractHeuristicQuestion(container);
-      if (!q || !q.question) {
-        log('⚠ 发现疑似弹题但无法解析题目,已记录 DOM', 'warn');
-        log('DOM: ' + String(container.outerHTML).slice(0, 1500), 'info');
-        continue;
-      }
-      if (!container.__cxDomLogged) {
-        container.__cxDomLogged = true;
-        log('DOM侦察: ' + String(container.outerHTML).slice(0, 1500), 'info');
-      }
-      log(`❓ 检测到视频弹题${fromHeuristic ? '(启发式)' : ''}: ${q.question.slice(0, 40)}...`, 'warn');
-      await sleep(0.2); // 极速:不等待
-      const answers = await getAnswers(q);
-      const popupConf = (answers && typeof answers.confidence === 'number') ? answers.confidence : 0;
-      if (popupConf < CONFIG.minAccuracy) {
-        log(`弹题置信 ${Math.round(popupConf * 100)}% 低于门槛 ${Math.round(CONFIG.minAccuracy * 100)}%，不自动作答/提交`, 'warn');
-        return true;
-      }
-      const ok = setHeuristicAnswer(answers, q, container);
-      recordQuestion(q, answers);  // 收集弹题进题库
-      log(ok ? '弹题已作答,继续播放' : '弹题未能作答,尝试直接继续', ok ? 'ok' : 'warn');
-      await sleep(0.3); // 极速:答完立即继续
-      // 精确优先:先点"继续学习"(视频弹题专用),再兜底其他常见按钮
-      if (!clickButtonByText(win, ['继续学习'])) {
-        clickButtonByText(win, ['确定', '提交', '下一题', '关闭', '继续', '我知道了']);
-      }
-      try { if (player) player.play(); } catch (e) { /* ignore */ }
-      return true;
     }
     return false;
+  }
+
+  // 检查自身、任意祖先或任意后代是否已被处理/提交，阻断冷却期内选择器降级到外层容器重交
+  function isRootBlockedByHistory(win, el) {
+    if (!el) return true;
+    if (wasHandledRecently(el) || wasRootSubmitted(win, el)) return true;
+    let anc = el.parentElement;
+    while (anc) {
+      if (wasHandledRecently(anc) || wasRootSubmitted(win, anc)) return true;
+      anc = anc.parentElement;
+    }
+    if (hasHandledOrSubmittedDescendant(win, el)) return true;
+    return false;
+  }
+
+  // 跨入口（tryPopupQuiz / topLevelQuiz）统一互斥锁，防止并发重复作答与双交
+  let activeQuizLock = false;
+
+  async function tryPopupQuiz(wins, player, taskState) {
+    if (activeQuizLock) return false;
+    if (!isCtrlAlive() || (taskState && taskState.cancelled)) return false;
+    activeQuizLock = true;
+    try {
+      const uniqueWins = Array.from(new Set((wins || []).filter((w) => w && w.document)));
+      for (const win of uniqueWins) {
+        if (!isCtrlAlive() || (taskState && taskState.cancelled)) return false;
+        let container = null;
+        for (const sel of QUIZ_SELECTORS) {
+          let els;
+          try { els = win.document.querySelectorAll(sel); } catch (e) { continue; }
+          for (const el of els) {
+            if (!isVisible(el)) continue;
+            const normRoot = normalizeQuizRoot(el);
+            if (!normRoot || isRootBlockedByHistory(win, normRoot)) continue;
+            container = normRoot;
+            break;
+          }
+          if (container) break;
+        }
+        if (!container) container = heuristicFindQuiz(win);
+        if (!container || isRootBlockedByHistory(win, container)) continue;
+
+        if (!CONFIG.autoWork) {
+          container.__cxHandledAt = Date.now();
+          log('检测到弹题，但自动答题已关闭，不自动作答/提交（请手动处理）', 'warn');
+          return true;
+        }
+        container.__cxHandledAt = Date.now();
+
+        // 若弹题内存在字体加密，先尝试解密；仍残留则禁止自动提交
+        let hasUnresolvedEncryption = false;
+        if (container.querySelector && container.querySelector('.font-cxsecret')) {
+          log('🔐 弹题检测到字体加密，正在尝试解密...', 'warn');
+          await decodeFont(win);
+          if (!isCtrlAlive() || (taskState && taskState.cancelled)) return false;
+          if (container.querySelector('.font-cxsecret')) {
+            hasUnresolvedEncryption = true;
+          }
+        }
+
+        // 检查容器内是否包含多个子题目（并过滤嵌套 .TiMu > .TiMu 避免重复计数）
+        const subItems = Array.from(container.querySelectorAll('.TiMu, .questionLi')).filter((n) => isVisible(n));
+        const containerIsQuestion = container.matches && container.matches('.TiMu, .questionLi');
+        const questionItems = containerIsQuestion ? [container].concat(subItems) : subItems;
+        const targets = questionItems.length ? filterOuterElements(questionItems) : [container];
+        const totalCount = targets.length;
+        let parsedCount = 0;
+        let answeredCount = 0;
+        let unknownTypeCount = 0;
+        let unverifiedCount = 0;
+        let confidenceSum = 0;
+
+        if (!hasUnresolvedEncryption) {
+          for (const itemEl of targets) {
+            if (!isCtrlAlive() || (taskState && taskState.cancelled)) return false;
+            let q = extractQuizQuestion(itemEl, win);
+            const fromHeuristic = !q || !q.question;
+            if (fromHeuristic) q = extractHeuristicQuestion(itemEl);
+            if (!q || !q.question) {
+              log('⚠ 发现疑似弹题但无法解析题目,已记录 DOM', 'warn');
+              log('DOM: ' + String(itemEl.outerHTML).slice(0, 1500), 'info');
+              continue;
+            }
+            parsedCount++;
+            if (!SUPPORTED_QUESTION_TYPES.has(String(q.type))) {
+              unknownTypeCount++;
+              log(`⚠ 弹题为未知题型(${q.type})，跳过自动作答并禁止提交`, 'warn');
+              continue;
+            }
+            if (!itemEl.__cxDomLogged) {
+              itemEl.__cxDomLogged = true;
+              log('DOM侦察: ' + String(itemEl.outerHTML).slice(0, 1500), 'info');
+            }
+            log(`❓ 检测到视频弹题${fromHeuristic ? '(启发式)' : ''}: ${q.question.slice(0, 40)}...`, 'warn');
+            await sleepCancelable(0.2, activeCtrl, () => !!(taskState && taskState.cancelled));
+            if (!isCtrlAlive() || (taskState && taskState.cancelled)) return false;
+            const answers = await getAnswers(q);
+            if (!isCtrlAlive() || (taskState && taskState.cancelled)) return false;
+            const qConf = (answers && typeof answers.confidence === 'number' && Number.isFinite(answers.confidence))
+              ? Math.max(0, Math.min(1, answers.confidence))
+              : 0;
+            if (qConf < CONFIG.minAccuracy) {
+              unverifiedCount++;
+              log(`弹题置信 ${Math.round(qConf * 100)}% 低于门槛 ${Math.round(CONFIG.minAccuracy * 100)}%，不自动作答/提交`, 'warn');
+              continue;
+            }
+            const writeCtx = {};
+            const filled = fromHeuristic
+              ? setHeuristicAnswer(answers, q, itemEl, writeCtx)
+              : setQuizAnswer(answers, q, itemEl, win, writeCtx);
+            const verify = filled
+              ? verifyQuestionAnswer(q, itemEl, answers, win, writeCtx)
+              : { verified: false, reason: 'fill_failed' };
+            recordQuestion(q, answers);
+            if (verify.verified) {
+              answeredCount++;
+              confidenceSum += qConf;
+            } else {
+              unverifiedCount++;
+              log(`弹题作答验证未通过(${verify.reason})，禁止自动提交`, 'warn');
+            }
+          }
+        }
+
+        if (!isCtrlAlive() || (taskState && taskState.cancelled)) return false;
+
+        const fp = computeQuizFingerprint(container);
+        const decision = evaluateAutoSubmit({
+          entryType: 'popup',
+          totalCount,
+          parsedCount,
+          answeredCount,
+          confidenceSum,
+          hasUnresolvedEncryption,
+          unknownTypeCount,
+          unverifiedCount
+        }, CONFIG, { win, root: container, ctrl: activeCtrl, fingerprint: fp });
+
+        if (!decision.allowSubmit) {
+          log(`弹题未自动提交：${decision.message}`, 'warn');
+          return true;
+        }
+
+        log(`弹题已验证作答（置信 ${Math.round(decision.accuracy * 100)}%），准备提交`, 'ok');
+        await sleepCancelable(0.3, activeCtrl, () => !!(taskState && taskState.cancelled));
+        if (!isCtrlAlive() || (taskState && taskState.cancelled)) return false;
+        const submitStatus = {};
+        const submitted = await executeApprovedSubmit(win, container, decision, {
+          scopeOnly: true,
+          confirmAfterSubmit: true,
+          waitAfterSubmitSec: 0.2,
+          taskState,
+          outStatus: submitStatus
+        });
+        if (!isCtrlAlive() || (taskState && taskState.cancelled)) return false;
+        if (submitted) {
+          // 提交完成后，优先点弹窗内“继续学习”；仅当不存在待确认弹窗时才点关闭
+          if (!clickContinueButton(win, container, { scopeOnly: true })) {
+            const hasPendingConfirm = !!findActionButton(win, container, {
+              exactTexts: ['确定', '确认', '好的'],
+              scopeOnly: true
+            });
+            if (submitStatus.confirmed || !hasPendingConfirm) {
+              clickCloseButton(win, container, { scopeOnly: true });
+            }
+          }
+          try { if (player) player.play(); } catch (e) { /* ignore */ }
+        } else if (!submitStatus.rejectedByGuard && isCtrlAlive() && !PAUSED && CONFIG.autoSubmit === true) {
+          // 某些弹题提交按钮本身文案为“继续学习”时，仅在未因守卫拒绝且上下文仍有效时允许点击继续
+          if (clickContinueButton(win, container, { scopeOnly: true })) {
+            markRootSubmitted(win, container, fp);
+            try { if (player) player.play(); } catch (e) { /* ignore */ }
+          } else {
+            log('弹题未找到提交入口，请手动处理', 'warn');
+          }
+        }
+        return true;
+      }
+      return false;
+    } finally {
+      activeQuizLock = false;
+    }
   }
 
   /* ==================== 每日刷课时长统计(纪律) ==================== */
@@ -1354,26 +2561,46 @@
     try { player.playbackRate(CONFIG.speed); } catch (e) { /* ignore */ }
     try { player.play(); } catch (e) { /* ignore */ }
     log(`▶ 开始播放视频(静音, ${CONFIG.speed}x 原速)`, 'ok');
+    const ctrl = activeCtrl;
     await new Promise((resolve) => {
       let finished = false;
       let timer = null;
       let progressTimer = null;
       let quizBusy = false;
+      let consecutiveErrors = 0;
+      const taskState = { cancelled: false };
+      const onEnded = () => {
+        if (finished || !isCtrlAlive(ctrl)) return;
+        log('视频播放结束', 'ok');
+        finish();
+      };
       const finish = () => {
         if (finished) return;
         finished = true;
-        clearInterval(timer);
-        if (progressTimer) clearInterval(progressTimer);
+        taskState.cancelled = true;
+        if (timer !== null) { try { clearInterval(timer); } catch (e) {} timer = null; }
+        if (progressTimer !== null) { try { clearInterval(progressTimer); } catch (e) {} progressTimer = null; }
+        try { if (typeof player.off === 'function') player.off('ended', onEnded); } catch (e) {}
         resolve();
       };
+      if (ctrl && typeof ctrl.addCleanup === 'function') {
+        ctrl.addCleanup(finish);
+      }
       timer = setInterval(async () => {
+        if (finished || !isCtrlAlive(ctrl)) { finish(); return; }
+        if (!isNodeConnected(iframe)) {
+          log('视频 iframe 已脱离文档，提前结束等待', 'warn');
+          finish();
+          return;
+        }
         if (quizBusy) return;
         quizBusy = true;
         try {
           if (player.paused()) {
             // 暂停 = 大概率是弹题,先在三个窗口里找题目(播放器iframe/章节iframe/顶层)
-            await tryPopupQuiz([win, outerWin, window], player);
+            await tryPopupQuiz([win, outerWin, window], player, taskState);
           }
+          if (finished || !isCtrlAlive(ctrl)) { finish(); return; }
           if (typeof win.isUnFinishJob === 'function' && !win.isUnFinishJob()) {
             log('学习通报告本任务点已完成', 'ok');
             finish();
@@ -1382,11 +2609,21 @@
           if (player.paused()) {
             try { player.play(); } catch (e) { /* ignore */ }
           }
-        } catch (e) { /* ignore */ }
-        quizBusy = false;
+          consecutiveErrors = 0;
+        } catch (e) {
+          consecutiveErrors++;
+          if (consecutiveErrors >= 5) {
+            log('视频播放器连续异常，退出等待防止卡死', 'warn');
+            finish();
+            return;
+          }
+        } finally {
+          quizBusy = false;
+        }
       }, 2000);
       // [StudyWhale] 向安卓宿主上报视频进度（秒），用于状态栏通知
       const reportProgress = () => {
+        if (finished || !isCtrlAlive(ctrl)) { finish(); return; }
         try {
           if (typeof AndroidBridge !== 'undefined' && AndroidBridge.studyProgress) {
             AndroidBridge.studyProgress(Math.round(player.currentTime() || 0), Math.round(player.duration() || 0), !!player.paused());
@@ -1395,7 +2632,7 @@
       };
       reportProgress();
       progressTimer = setInterval(reportProgress, 1000);
-      try { player.on('ended', () => { log('视频播放结束', 'ok'); finish(); }); } catch (e) { /* ignore */ }
+      try { player.on('ended', onEnded); } catch (e) { /* ignore */ }
     });
     // 累加今日刷课时长(按视频实际时长折算)
     try {
@@ -1419,12 +2656,35 @@
     audio.volume = 0;
     try { audio.play().catch(() => { /* 首次可能需要用户点击页面 */ }); } catch (e) { /* ignore */ }
     log('♪ 开始播放音频(静音)', 'ok');
+    const ctrl = activeCtrl;
     await new Promise((resolve) => {
-      const timer = setInterval(() => {
-        if (audio.ended) { clearInterval(timer); resolve(); return; }
-        if (audio.paused) { try { audio.play().catch(() => { /* ignore */ }); } catch (e) { /* ignore */ } }
+      let finished = false;
+      let timer = null;
+      let consecutiveErrors = 0;
+      const onEnded = () => finish();
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (timer !== null) { try { clearInterval(timer); } catch (e) {} timer = null; }
+        try { if (typeof audio.removeEventListener === 'function') audio.removeEventListener('ended', onEnded); } catch (e) {}
+        resolve();
+      };
+      if (ctrl && typeof ctrl.addCleanup === 'function') {
+        ctrl.addCleanup(finish);
+      }
+      timer = setInterval(() => {
+        if (finished || !isCtrlAlive(ctrl)) { finish(); return; }
+        if (!isNodeConnected(iframe)) { finish(); return; }
+        try {
+          if (audio.ended) { finish(); return; }
+          if (audio.paused) { try { audio.play().catch(() => { /* ignore */ }); } catch (e) { /* ignore */ } }
+          consecutiveErrors = 0;
+        } catch (e) {
+          consecutiveErrors++;
+          if (consecutiveErrors >= 5) finish();
+        }
       }, 2000);
-      audio.addEventListener('ended', () => { clearInterval(timer); resolve(); });
+      audio.addEventListener('ended', onEnded);
     });
     log('✓ 音频任务完成');
   }
@@ -1462,6 +2722,7 @@
   }
 
   async function workTask(iframe) {
+    if (!CONFIG.autoWork) { log('自动答题已关闭，跳过章节测验', 'warn'); return; }
     await waitIframeLoaded(iframe);
     const outerWin = iframe.contentWindow;
     let innerIframe = null;
@@ -1469,88 +2730,207 @@
     if (!innerIframe) { log('测验内层 iframe 未找到,跳过', 'warn'); return; }
     await waitIframeLoaded(innerIframe);
     const win = innerIframe.contentWindow;
-    await waitElementLoaded(win, '.TiMu, .questionLi', 30000);
-    if (win.document.querySelector('.font-cxsecret')) {
-      log('🔐 测验检测到字体加密,正在自动解密...', 'warn');
-      await decodeFont(win);
+    if (!win || !win.document) return;
+    // 防重入/防重复提交守卫
+    if (win.__cxWorkState === 'running' || win.__cxWorkState === 'done') {
+      log('该测验窗口正在处理或已完成，跳过重复处理', 'info');
+      return;
+    }
+    win.__cxWorkState = 'running';
+    try {
+      await waitElementLoaded(win, '.TiMu, .questionLi', 30000);
+      // 双结构:老版章节测验(.TiMu)/ 新版内嵌作业(.questionLi,如 doHomeWorkNew)，过滤嵌套 .TiMu > .TiMu
+      let els = filterOuterElements(Array.from(win.document.querySelectorAll('.TiMu')));
+      let workStyle = false;
+      if (!els.length) {
+        els = filterOuterElements(Array.from(win.document.querySelectorAll('.questionLi')));
+        workStyle = true;
+      }
+      if (!els.length) { log('未找到题目', 'warn'); return; }
+
+      let hasUnresolvedEncryption = false;
       if (win.document.querySelector('.font-cxsecret')) {
-        log('⚠ 字体解密未成功,跳过自动作答(不会乱提交)', 'warn');
-        try { win.alert = () => {}; if (typeof win.noSubmit === 'function') win.noSubmit(); } catch (e) { /* ignore */ }
-        return;
+        log('🔐 测验检测到字体加密,正在自动解密...', 'warn');
+        await decodeFont(win);
+        if (win.document.querySelector('.font-cxsecret')) {
+          hasUnresolvedEncryption = true;
+        }
       }
-    }
-    // 双结构:老版章节测验(.TiMu)/ 新版内嵌作业(.questionLi,如 doHomeWorkNew)
-    let els = Array.from(win.document.querySelectorAll('.TiMu'));
-    let workStyle = false;
-    if (!els.length) {
-      els = Array.from(win.document.querySelectorAll('.questionLi'));
-      workStyle = true;
-    }
-    if (!els.length) { log('未找到题目', 'warn'); return; }
-    log(`📝 章节测验${workStyle ? '(作业结构)' : ''},共 ${els.length} 题`, 'ok');
-    const tasks = [];
-    for (const el of els) {
-      const q = workStyle ? extractWorkQuestion(el) : extractQuizQuestion(el);
-      if (q) tasks.push({ q, el });
-    }
-    let okCount = 0;
-    let confidenceSum = 0;
-    for (let i = 0; i < tasks.length; i++) {
-      const { q, el } = tasks[i];
-      await randomSleep(CONFIG.answerIntervalMin, CONFIG.answerIntervalMax);
-      const answers = await getAnswers(q);
-      const qConf = (answers && typeof answers.confidence === 'number') ? Math.max(0, Math.min(1, answers.confidence)) : 0;
-      const ok = setQuizAnswer(answers, q, el, win);
-      recordQuestion(q, answers);  // 收集测验题进题库
-      if (ok) { okCount++; confidenceSum += qConf; }
-      log(`第 ${i + 1}/${tasks.length} 题(类型 ${q.type}) ${ok ? '✓ 已作答' : '✗ 无答案'} · 置信 ${Math.round(qConf * 100)}%`, ok ? 'ok' : 'warn');
-    }
-    // [StudyWhale] 预估正确率 = 各题置信度之和 / 总题数；未答或答不出的按 0 计
-    const accuracy = tasks.length ? confidenceSum / tasks.length : 0;
-    if (CONFIG.autoSubmit && accuracy >= CONFIG.minAccuracy) {
-      await randomSleep(CONFIG.submitDelayMin, CONFIG.submitDelayMax);
-      log(`预估正确率 ${Math.round(accuracy * 100)}%（门槛 ${Math.round(CONFIG.minAccuracy * 100)}%）,正在提交...`, 'ok');
-      let submitted = false;
-      try {
-        if (typeof win.btnBlueSubmit === 'function') { win.btnBlueSubmit(); submitted = true; }
-        else if (typeof win.submitWork === 'function') { win.submitWork(); submitted = true; }
-      } catch (e) { /* ignore */ }
-      if (!submitted) submitted = clickButtonByText(win, ['交卷', '提交', '确认提交'].concat(ruleList('extraSubmitTexts')));
-      if (submitted) {
-        await sleep(3);
-        try { if (typeof win.submitCheckTimes === 'function') win.submitCheckTimes(); } catch (e) { /* ignore */ }
-        log('已触发提交', 'ok');
+
+      const totalCount = els.length;
+      let parsedCount = 0;
+      let answeredCount = 0;
+      let unknownTypeCount = 0;
+      let unverifiedCount = 0;
+      let confidenceSum = 0;
+
+      if (!hasUnresolvedEncryption) {
+        log(`📝 章节测验${workStyle ? '(作业结构)' : ''},共 ${totalCount} 题`, 'ok');
+        for (let i = 0; i < els.length; i++) {
+          const el = els[i];
+          const q = workStyle ? extractWorkQuestion(el, win) : extractQuizQuestion(el, win);
+          if (!q) {
+            log(`第 ${i + 1}/${totalCount} 题 ✗ 解析失败`, 'warn');
+            continue;
+          }
+          parsedCount++;
+          if (!SUPPORTED_QUESTION_TYPES.has(String(q.type))) {
+            unknownTypeCount++;
+            log(`第 ${i + 1}/${totalCount} 题 ✗ 未知题型(${q.type})，跳过作答`, 'warn');
+            continue;
+          }
+          await randomSleep(CONFIG.answerIntervalMin, CONFIG.answerIntervalMax);
+          const answers = await getAnswers(q);
+          const qConf = (answers && typeof answers.confidence === 'number' && Number.isFinite(answers.confidence))
+            ? Math.max(0, Math.min(1, answers.confidence))
+            : 0;
+          const writeCtx = {};
+          const filled = setQuizAnswer(answers, q, el, win, writeCtx);
+          const verify = filled
+            ? verifyQuestionAnswer(q, el, answers, win, writeCtx)
+            : { verified: false, reason: 'fill_failed' };
+          recordQuestion(q, answers);  // 收集测验题进题库
+          if (verify.verified) {
+            answeredCount++;
+            confidenceSum += qConf;
+          } else {
+            unverifiedCount++;
+          }
+          log(
+            `第 ${i + 1}/${totalCount} 题(类型 ${q.type}) ${verify.verified ? '✓ 已作答并验证' : `✗ 未通过验证(${verify.reason})`} · 置信 ${Math.round(qConf * 100)}%`,
+            verify.verified ? 'ok' : 'warn'
+          );
+        }
+      }
+
+      const workRoot = win.document.body || win.document.documentElement;
+      const workFp = computeQuizFingerprint(workRoot);
+      const decision = evaluateAutoSubmit({
+        entryType: 'work',
+        totalCount,
+        parsedCount,
+        answeredCount,
+        confidenceSum,
+        hasUnresolvedEncryption,
+        unknownTypeCount,
+        unverifiedCount
+      }, CONFIG, { win, root: workRoot, ctrl: activeCtrl, fingerprint: workFp });
+
+      if (decision.allowSubmit) {
+        const delaySec = Math.floor(Math.random() * (CONFIG.submitDelayMax - CONFIG.submitDelayMin + 1)) + CONFIG.submitDelayMin;
+        await sleepCancelable(delaySec, activeCtrl);
+        if (!isCtrlAlive()) return;
+        log(`${decision.message}，正在提交...`, 'ok');
+        const submitted = await executeApprovedSubmit(win, null, decision, {
+          allowGlobalHooks: true,
+          confirmAfterSubmit: true,
+          waitAfterSubmitSec: 3
+        });
+        if (submitted) {
+          win.__cxWorkState = 'done';
+          log('已触发提交', 'ok');
+        } else {
+          log('未找到提交入口,请手动提交', 'warn');
+        }
       } else {
-        log('未找到提交入口,请手动提交', 'warn');
+        log(decision.message, 'warn');
+        try { win.alert = () => {}; if (typeof win.noSubmit === 'function') win.noSubmit(); } catch (e) { /* ignore */ }
       }
-    } else {
-      log(`预估正确率 ${Math.round(accuracy * 100)}% 低于门槛 ${Math.round(CONFIG.minAccuracy * 100)}%,暂存不提交`, 'warn');
-      try { win.alert = () => {}; if (typeof win.noSubmit === 'function') win.noSubmit(); } catch (e) { /* ignore */ }
+    } finally {
+      if (win.__cxWorkState === 'running') win.__cxWorkState = 'idle';
     }
   }
 
   async function homeworkTask() {
     initPanel();
-    await waitElementLoaded(window, '.questionLi', 30000);
-    if (window.document.querySelector('.font-cxsecret')) {
-      log('🔐 作业检测到字体加密,正在自动解密...', 'warn');
-      await decodeFont(window);
+    if (!CONFIG.autoWork) {
+      log('自动答题已关闭，跳过作业页自动填写', 'warn');
+      return;
     }
-    const els = Array.from(document.querySelectorAll('.questionLi'));
-    if (!els.length) { log('未找到作业题目', 'warn'); return; }
-    log(`📝 作业页,共 ${els.length} 题(填写后不会自动交卷,请检查后手动提交)`, 'ok');
-    let okCount = 0;
-    for (let i = 0; i < els.length; i++) {
-      await randomSleep(CONFIG.answerIntervalMin, CONFIG.answerIntervalMax);
-      const q = extractWorkQuestion(els[i]);
-      if (!q) continue;
-      const answers = await getAnswers(q);
-      const ok = setQuizAnswer(answers, q, els[i], window);
-      if (ok) okCount++;
-      const size = (answers || []).join('').length;
-      log(`第 ${i + 1}/${els.length} 题 ${ok ? `✓ 已作答(回读校验通过, ${size} 字)` : `✗ 写入失败或无可匹配答案(收到 ${size} 字)`}`, ok ? 'ok' : 'warn');
+    if (window.__cxHomeworkState === 'running' || window.__cxHomeworkState === 'done') {
+      log('当前作业页正在处理或已完成，跳过重复处理', 'info');
+      return;
     }
-    log(`作业填写完成(${okCount}/${els.length}),请人工检查后手动提交`);
+    window.__cxHomeworkState = 'running';
+    try {
+      await waitElementLoaded(window, '.questionLi', 30000);
+      const els = Array.from(document.querySelectorAll('.questionLi'));
+      if (!els.length) { log('未找到作业题目', 'warn'); return; }
+
+      let hasUnresolvedEncryption = false;
+      if (window.document.querySelector('.font-cxsecret')) {
+        log('🔐 作业检测到字体加密,正在自动解密...', 'warn');
+        await decodeFont(window);
+        if (window.document.querySelector('.font-cxsecret')) {
+          hasUnresolvedEncryption = true;
+        }
+      }
+
+      const totalCount = els.length;
+      let parsedCount = 0;
+      let answeredCount = 0;
+      let unknownTypeCount = 0;
+      let unverifiedCount = 0;
+      let confidenceSum = 0;
+
+      if (hasUnresolvedEncryption) {
+        log('⚠ 作业字体解密未成功，中止自动填写（避免写入乱码答案）', 'warn');
+      } else {
+        log(`📝 作业页,共 ${totalCount} 题(填写后不会自动交卷,请检查后手动提交)`, 'ok');
+        for (let i = 0; i < els.length; i++) {
+          await randomSleep(CONFIG.answerIntervalMin, CONFIG.answerIntervalMax);
+          const q = extractWorkQuestion(els[i], window);
+          if (!q) {
+            log(`第 ${i + 1}/${totalCount} 题 ✗ 解析失败`, 'warn');
+            continue;
+          }
+          parsedCount++;
+          if (!SUPPORTED_QUESTION_TYPES.has(String(q.type))) {
+            unknownTypeCount++;
+            log(`第 ${i + 1}/${totalCount} 题 ✗ 未知题型(${q.type})，跳过填写`, 'warn');
+            continue;
+          }
+          const answers = await getAnswers(q);
+          const qConf = (answers && typeof answers.confidence === 'number' && Number.isFinite(answers.confidence))
+            ? Math.max(0, Math.min(1, answers.confidence))
+            : 0;
+          const writeCtx = {};
+          const filled = setQuizAnswer(answers, q, els[i], window, writeCtx);
+          const verify = filled
+            ? verifyQuestionAnswer(q, els[i], answers, window, writeCtx)
+            : { verified: false, reason: 'fill_failed' };
+          if (verify.verified) {
+            answeredCount++;
+            confidenceSum += qConf;
+          } else {
+            unverifiedCount++;
+          }
+          const size = (answers || []).join('').length;
+          log(
+            `第 ${i + 1}/${totalCount} 题 ${verify.verified ? `✓ 已作答(回读校验通过, ${size} 字)` : `✗ 写入或回读验证失败(${verify.reason}, 收到 ${size} 字)`}`,
+            verify.verified ? 'ok' : 'warn'
+          );
+        }
+      }
+
+      const decision = evaluateAutoSubmit({
+        entryType: 'homework',
+        totalCount,
+        parsedCount,
+        answeredCount,
+        confidenceSum,
+        hasUnresolvedEncryption,
+        unknownTypeCount,
+        unverifiedCount
+      }, CONFIG);
+      // 仅在解密未阻断且至少成功写入并验证 1 题时标记完成；全失败/未解密时恢复 idle 允许重试
+      if (!hasUnresolvedEncryption && answeredCount > 0) {
+        window.__cxHomeworkState = 'done';
+      }
+      log(`作业填写完成(${answeredCount}/${totalCount})，${decision.message}`);
+    } finally {
+      if (window.__cxHomeworkState === 'running') window.__cxHomeworkState = 'idle';
+    }
   }
 
   /* ==================== 章节主循环 ==================== */
@@ -1588,46 +2968,207 @@
     return false;
   }
 
-  // 顶层弹题处理(2026 新版弹题直接渲染在顶层 document,选项是 radio)
+  // 顶层弹题/顶层测验处理（统一接入 evaluateAutoSubmit、跨入口互斥、去重与回读验证）
   async function topLevelQuiz() {
-    if (!CONFIG.autoWork) return;
-    const els = Array.from(document.querySelectorAll('.TiMu'));
-    if (els.length) {
-      log(`📝 检测到顶层测验(共 ${els.length} 题)`, 'ok');
-      let okCount = 0;
-      for (let i = 0; i < els.length; i++) {
-        await randomSleep(CONFIG.answerIntervalMin, CONFIG.answerIntervalMax);
-        const q = extractQuizQuestion(els[i]);
-        if (!q) continue;
-        const answers = await getAnswers(q);
-        const topConf = (answers && typeof answers.confidence === 'number') ? answers.confidence : 0;
-        if (topConf < CONFIG.minAccuracy) {
-          log(`顶层测验置信 ${Math.round(topConf * 100)}% 低于门槛 ${Math.round(CONFIG.minAccuracy * 100)}%，不自动作答`, 'warn');
-          continue;
+    if (!CONFIG.autoWork || PAUSED || dailyLimitReached || !isCtrlAlive()) return;
+    if (activeQuizLock) return;
+    activeQuizLock = true;
+    try {
+      const els = filterOuterElements(Array.from(document.querySelectorAll('.TiMu')).filter((el) => isVisible(el)));
+      if (els.length) {
+        // 仅作答尚未处理且未提交的新题，避免 1 道新题导致整页旧题被重复作答和双交
+        const pendingEls = els.filter((el) => !isRootBlockedByHistory(window, el));
+        if (!pendingEls.length) {
+          log('顶层测验近期已处理，跳过重复作答', 'info');
+          return;
         }
-        const ok = setQuizAnswer(answers, q, els[i], window);
-        if (ok) okCount++;
-        log(`第 ${i + 1}/${els.length} 题 ${ok ? '✓ 已作答' : '✗ 无答案'}`, ok ? 'ok' : 'warn');
+        pendingEls.forEach((el) => { el.__cxHandledAt = Date.now(); });
+
+        let hasUnresolvedEncryption = false;
+        if (document.querySelector('.font-cxsecret')) {
+          log('🔐 顶层测验检测到字体加密，正在自动解密...', 'warn');
+          await decodeFont(window);
+          if (!isCtrlAlive()) return;
+          if (document.querySelector('.font-cxsecret')) hasUnresolvedEncryption = true;
+        }
+
+        const totalCount = pendingEls.length;
+        let parsedCount = 0;
+        let answeredCount = 0;
+        let unknownTypeCount = 0;
+        let unverifiedCount = 0;
+        let confidenceSum = 0;
+
+        if (!hasUnresolvedEncryption) {
+          log(`📝 检测到顶层测验(共 ${totalCount} 题)`, 'ok');
+          for (let i = 0; i < pendingEls.length; i++) {
+            if (!isCtrlAlive() || PAUSED) return;
+            await randomSleep(CONFIG.answerIntervalMin, CONFIG.answerIntervalMax);
+            const q = extractQuizQuestion(pendingEls[i], window);
+            if (!q) {
+              log(`第 ${i + 1}/${totalCount} 题 ✗ 解析失败`, 'warn');
+              continue;
+            }
+            parsedCount++;
+            if (!SUPPORTED_QUESTION_TYPES.has(String(q.type))) {
+              unknownTypeCount++;
+              log(`第 ${i + 1}/${totalCount} 题 ✗ 未知题型(${q.type})，跳过作答`, 'warn');
+              continue;
+            }
+            const answers = await getAnswers(q);
+            if (!isCtrlAlive() || PAUSED) return;
+            const topConf = (answers && typeof answers.confidence === 'number' && Number.isFinite(answers.confidence))
+              ? Math.max(0, Math.min(1, answers.confidence))
+              : 0;
+            if (topConf < CONFIG.minAccuracy) {
+              unverifiedCount++;
+              log(`顶层测验第 ${i + 1} 题置信 ${Math.round(topConf * 100)}% 低于门槛 ${Math.round(CONFIG.minAccuracy * 100)}%，不自动作答`, 'warn');
+              continue;
+            }
+            const writeCtx = {};
+            const filled = setQuizAnswer(answers, q, pendingEls[i], window, writeCtx);
+            const verify = filled
+              ? verifyQuestionAnswer(q, pendingEls[i], answers, window, writeCtx)
+              : { verified: false, reason: 'fill_failed' };
+            if (verify.verified) {
+              answeredCount++;
+              confidenceSum += topConf;
+            } else {
+              unverifiedCount++;
+            }
+            log(`第 ${i + 1}/${totalCount} 题 ${verify.verified ? '✓ 已作答并验证' : `✗ 未通过验证(${verify.reason})`}`, verify.verified ? 'ok' : 'warn');
+          }
+        }
+
+        const topRoot = pendingEls.length === 1 ? normalizeQuizRoot(pendingEls[0]) : (document.body || document.documentElement);
+        const topFp = computeQuizFingerprint(topRoot);
+        const decision = evaluateAutoSubmit({
+          entryType: 'topLevel',
+          totalCount,
+          parsedCount,
+          answeredCount,
+          confidenceSum,
+          hasUnresolvedEncryption,
+          unknownTypeCount,
+          unverifiedCount
+        }, CONFIG, { win: window, root: topRoot, ctrl: activeCtrl, fingerprint: topFp });
+
+        if (decision.allowSubmit) {
+          const submitted = await executeApprovedSubmit(window, null, decision, {
+            allowGlobalHooks: false,
+            confirmAfterSubmit: true,
+            waitAfterSubmitSec: 0.3
+          });
+          if (submitted) {
+            pendingEls.forEach((el) => markRootSubmitted(window, el, computeQuizFingerprint(el)));
+          }
+          log(submitted ? `顶层测验已自动提交(${answeredCount}/${totalCount})` : `顶层测验作答完成(${answeredCount}/${totalCount}),未找到提交按钮请留意`, 'ok');
+        } else {
+          log(`顶层测验未自动提交(${answeredCount}/${totalCount})：${decision.message}`, 'warn');
+        }
+        return;
       }
-      log(`顶层测验作答完成(${okCount}/${els.length}),请留意提交按钮`, 'ok');
-      return;
-    }
-    const container = heuristicFindQuiz(window);
-    if (container) {
-      const q = extractHeuristicQuestion(container);
-      if (q && q.question) {
-        log(`❓ 检测到顶层弹题: ${q.question.slice(0, 40)}...`, 'warn');
-        const answers = await getAnswers(q);
-        const ok = setHeuristicAnswer(answers, q, container);
-        log(ok ? '弹题已作答' : '弹题未能作答', ok ? 'ok' : 'warn');
-        await sleep(0.3);
-        clickButtonByText(window, ['继续学习', '确定', '提交', '下一题', '关闭', '继续', '我知道了']);
+
+      const container = heuristicFindQuiz(window);
+      if (container && !isRootBlockedByHistory(window, container)) {
+        container.__cxHandledAt = Date.now();
+        let hasUnresolvedEncryption = false;
+        if (container.querySelector && container.querySelector('.font-cxsecret')) {
+          log('🔐 顶层弹题检测到字体加密，正在尝试解密...', 'warn');
+          await decodeFont(window);
+          if (!isCtrlAlive()) return;
+          if (container.querySelector('.font-cxsecret')) hasUnresolvedEncryption = true;
+        }
+        let parsedCount = 0;
+        let answeredCount = 0;
+        let unknownTypeCount = 0;
+        let unverifiedCount = 0;
+        let confidenceSum = 0;
+
+        if (!hasUnresolvedEncryption) {
+          const q = extractHeuristicQuestion(container);
+          if (q && q.question) {
+            parsedCount = 1;
+            if (!SUPPORTED_QUESTION_TYPES.has(String(q.type))) {
+              unknownTypeCount = 1;
+            } else {
+              log(`❓ 检测到顶层弹题: ${q.question.slice(0, 40)}...`, 'warn');
+              const answers = await getAnswers(q);
+              if (!isCtrlAlive() || PAUSED) return;
+              const topConf = (answers && typeof answers.confidence === 'number' && Number.isFinite(answers.confidence))
+                ? Math.max(0, Math.min(1, answers.confidence))
+                : 0;
+              if (topConf >= CONFIG.minAccuracy) {
+                const writeCtx = {};
+                const filled = setHeuristicAnswer(answers, q, container, writeCtx);
+                const verify = filled
+                  ? verifyQuestionAnswer(q, container, answers, window, writeCtx)
+                  : { verified: false, reason: 'fill_failed' };
+                if (verify.verified) {
+                  answeredCount = 1;
+                  confidenceSum = topConf;
+                  log('顶层弹题已作答并验证', 'ok');
+                } else {
+                  unverifiedCount = 1;
+                  log(`顶层弹题作答验证未通过(${verify.reason})`, 'warn');
+                }
+              } else {
+                unverifiedCount = 1;
+                log(`顶层弹题置信 ${Math.round(topConf * 100)}% 低于门槛 ${Math.round(CONFIG.minAccuracy * 100)}%，不自动作答/提交`, 'warn');
+              }
+            }
+          }
+        }
+
+        const fp = computeQuizFingerprint(container);
+        const decision = evaluateAutoSubmit({
+          entryType: 'topLevel',
+          totalCount: 1,
+          parsedCount,
+          answeredCount,
+          confidenceSum,
+          hasUnresolvedEncryption,
+          unknownTypeCount,
+          unverifiedCount
+        }, CONFIG, { win: window, root: container, ctrl: activeCtrl, fingerprint: fp });
+
+        if (decision.allowSubmit) {
+          await sleepCancelable(0.3, activeCtrl);
+          if (!isCtrlAlive()) return;
+          const submitStatus = {};
+          const submitted = await executeApprovedSubmit(window, container, decision, {
+            scopeOnly: true,
+            confirmAfterSubmit: true,
+            waitAfterSubmitSec: 0.2,
+            outStatus: submitStatus
+          });
+          if (submitted) {
+            if (!clickContinueButton(window, container, { scopeOnly: true })) {
+              const hasPendingConfirm = !!findActionButton(window, container, {
+                exactTexts: ['确定', '确认', '好的'],
+                scopeOnly: true
+              });
+              if (submitStatus.confirmed || !hasPendingConfirm) {
+                clickCloseButton(window, container, { scopeOnly: true });
+              }
+            }
+          } else if (!submitStatus.rejectedByGuard && isCtrlAlive() && !PAUSED && CONFIG.autoSubmit === true) {
+            if (clickContinueButton(window, container, { scopeOnly: true })) {
+              markRootSubmitted(window, container, fp);
+            }
+          }
+        } else {
+          log(`顶层弹题未自动提交：${decision.message}`, 'warn');
+        }
       }
+    } finally {
+      activeQuizLock = false;
     }
   }
 
   // 新版知识卡片循环(2025-2026 knowledge/cards 结构:卡片内嵌视频/图片/检测模块,顶层切节)
   async function newChapterLoop(cardsWin) {
+    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
     log('🧭 检测到新版知识卡片结构,启用新适配', 'ok');
     const limitHit = () => {
       try {
@@ -1640,16 +3181,19 @@
     }
     // 0) 顶层题目(新版弹题/判断题直接渲染在顶层 document)
     await topLevelQuiz();
+    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
     // 1) 学习检测:点击 tab → 等 work iframe → 做题;若无 work iframe 则尝试顶层题目
     if (CONFIG.autoWork) {
       const tabClicked = clickByText(cardsWin, ['学习检测', '学习测验']);
       if (tabClicked) {
-        await sleep(2);
+        await sleepCancelable(2, activeCtrl);
+        if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
         let workFrame = null;
         for (let i = 0; i < 20 && !workFrame; i++) {
+          if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
           const fs = Array.from(cardsWin.document.querySelectorAll('iframe'));
           workFrame = fs.find((f) => /\/ananas\/modules\/work\//.test(String(f.src || ''))) || null;
-          if (!workFrame) await sleep(1);
+          if (!workFrame) await sleepCancelable(1, activeCtrl);
         }
         if (workFrame) {
           await workTask(workFrame);
@@ -1660,32 +3204,38 @@
         }
       }
     }
+    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
     // 2) 视频任务(平台未限流时)
     if (!limitHit()) {
       let videoFrame = null;
       for (let i = 0; i < 20 && !videoFrame; i++) {
+        if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
         const fs = Array.from(cardsWin.document.querySelectorAll('iframe'));
         videoFrame = fs.find((f) => /\/ananas\/modules\/video\//.test(String(f.src || ''))) || null;
-        if (!videoFrame) await sleep(1);
+        if (!videoFrame) await sleepCancelable(1, activeCtrl);
       }
       if (videoFrame && CONFIG.autoVideo) {
         await videoTask(videoFrame, cardsWin);
       }
     }
+    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
     // 3) 图片任务
     {
       const fs = Array.from(cardsWin.document.querySelectorAll('iframe'));
       const imgFrame = fs.find((f) => /\/ananas\/modules\/(img|image|picture)\//.test(String(f.src || '')));
       if (imgFrame) await imageTask(imgFrame);
     }
+    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
     // 3.5) PDF/文档任务(纯 PDF 单模块卡片,如 3.8 节)
     {
       const fs = Array.from(cardsWin.document.querySelectorAll('iframe'));
       const pdfFrame = fs.find((f) => /\/ananas\/modules\/pdf\//.test(String(f.src || '')));
       if (pdfFrame) await pdfTask(pdfFrame);
     }
+    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
     // 4) 切下一节
-    await sleep(0.3);
+    await sleepCancelable(0.3, activeCtrl);
+    if (PAUSED || dailyLimitReached || !isCtrlAlive()) return;
     if (CONFIG.autoJump && clickNextSection()) {
       log('→ 切换到下一节', 'ok');
     } else {
@@ -1778,7 +3328,12 @@
     }
     let finishedCount = 0;
     for (const icon of Array.from(icons)) {
-      if (PAUSED) { log('⏸ 已暂停,本轮任务停止(点面板 ▶ 恢复)', 'warn'); return; }
+      if (!isCtrlAlive()) return;
+      if (PAUSED) {
+        lastIframeUrl = '';
+        log('⏸ 已暂停,本轮任务停止(点面板 ▶ 恢复)', 'warn');
+        return;
+      }
       if (dailyLimitReached) { log('⏹ 今日刷课已到上限,停止任务处理', 'warn'); return; }
       const parent = icon.parentElement;
       if (parent && parent.classList.contains('ans-job-finished')) { finishedCount++; continue; }
@@ -1808,7 +3363,11 @@
       } catch (e) {
         log(`任务处理异常: ${e.message}`, 'err');
       }
-      await sleep(0.3);
+      await sleepCancelable(0.3, activeCtrl);
+    }
+    if (!isCtrlAlive() || PAUSED || dailyLimitReached) {
+      if (PAUSED) lastIframeUrl = '';
+      return;
     }
     log(`本章扫描结束(共 ${icons.length} 个任务点)`, 'ok');
     if (CONFIG.autoJump) {
@@ -1818,15 +3377,82 @@
     }
   }
 
+  // 防止同一文档多次注入时产生多个并发轮询引擎（统一托管定时器与子任务清理器）
+  function registerActiveController() {
+    try {
+      if (window.__cxActiveStudyController && typeof window.__cxActiveStudyController.dispose === 'function') {
+        window.__cxActiveStudyController.dispose();
+      }
+    } catch (e) { /* ignore */ }
+    const timers = new Set();
+    const timeouts = new Set();
+    const cleanups = new Set();
+    let epochSeq = 1;
+    try {
+      epochSeq = (Number(window.__cxStudyEpochSeq) || 0) + 1;
+      window.__cxStudyEpochSeq = epochSeq;
+    } catch (e) { /* ignore */ }
+    const ctrl = {
+      epoch: epochSeq,
+      disposed: false,
+      isAlive() {
+        return !ctrl.disposed;
+      },
+      addInterval(fn, ms) {
+        if (ctrl.disposed) return null;
+        const id = setInterval(() => {
+          if (ctrl.disposed) return;
+          fn();
+        }, ms);
+        timers.add(id);
+        return id;
+      },
+      addTimeout(fn, ms) {
+        if (ctrl.disposed) return null;
+        const id = setTimeout(() => {
+          timeouts.delete(id);
+          if (ctrl.disposed) return;
+          fn();
+        }, ms);
+        timeouts.add(id);
+        return id;
+      },
+      addCleanup(fn) {
+        if (typeof fn !== 'function') return;
+        if (ctrl.disposed) {
+          try { fn(); } catch (e) {}
+          return;
+        }
+        cleanups.add(fn);
+      },
+      dispose() {
+        if (ctrl.disposed) return;
+        ctrl.disposed = true;
+        timers.forEach((id) => { try { clearInterval(id); } catch (e) {} });
+        timers.clear();
+        timeouts.forEach((id) => { try { clearTimeout(id); } catch (e) {} });
+        timeouts.clear();
+        const cbs = Array.from(cleanups);
+        cleanups.clear();
+        cbs.forEach((fn) => { try { fn(); } catch (e) {} });
+      }
+    };
+    activeCtrl = ctrl;
+    try { window.__cxActiveStudyController = ctrl; } catch (e) { /* ignore */ }
+    return ctrl;
+  }
+
   function startWatch() {
+    const ctrl = registerActiveController();
     initPanel();
     log('挂机引擎已启动,开始扫描任务点...', 'ok');
     let lastNoFrameDiag = 0;
     let lastCrossDiag = 0;
     let lastBlankDiag = 0;
     let lastTopRunAt = 0;
-    setInterval(async () => {
+    ctrl.addInterval(async () => {
       try {
+        if (ctrl.disposed || PAUSED || dailyLimitReached) return;
         const f = findChapterFrame();
         if (!f) {
           const now = Date.now();
@@ -1834,13 +3460,18 @@
             lastNoFrameDiag = now;
             log('🔎 未找到章节 iframe，页面诊断: ' + describePageForDiagnostics(), 'warn');
             const direct = document.querySelector('.ans-job-icon') || document.querySelector('.TiMu') || document.querySelector('mooc-ans, .knowledge-card');
-            if (direct && !running && now - lastTopRunAt > 15000) {
+            if (direct && !running && !PAUSED && !dailyLimitReached && now - lastTopRunAt > 15000) {
               lastTopRunAt = now;
               running = true;
               setStatus('工作中');
-              try { await chapterLoop(null, true); } catch (e) { log('主循环异常: ' + e.message, 'err'); }
-              running = false;
-              setStatus('待机');
+              try {
+                await chapterLoop(null, true);
+              } catch (e) {
+                try { log('主循环异常: ' + e.message, 'err'); } catch (_) {}
+              } finally {
+                running = false;
+                if (!ctrl.disposed) setStatus(PAUSED ? '已暂停' : '待机');
+              }
             }
           }
           return;
@@ -1862,18 +3493,26 @@
           }
           return;
         }
-        if (url !== lastIframeUrl) {
+        // 先检查是否空闲再更新 lastIframeUrl，避免并发期间切章的新 url 被永久跳过
+        if (url !== lastIframeUrl && !running) {
           lastIframeUrl = url;
-          if (!running) {
-            running = true;
-            setStatus('工作中');
-            try { await chapterLoop(f); } catch (e) { log('主循环异常: ' + e.message, 'err'); }
+          running = true;
+          setStatus('工作中');
+          let failed = false;
+          try {
+            await chapterLoop(f);
+          } catch (e) {
+            failed = true;
+            try { log('主循环异常: ' + e.message, 'err'); } catch (_) {}
+          } finally {
+            if (PAUSED || failed) lastIframeUrl = '';
             running = false;
-            setStatus('待机');
+            if (!ctrl.disposed) setStatus(PAUSED ? '已暂停' : '待机');
           }
         }
       } catch (e) { /* ignore */ }
     }, ruleNum('pollMs', 3000));
+    return ctrl;
   }
 
   /* ==================== 自动更新检测(空闲时自动刷新升级) ==================== */
@@ -1896,6 +3535,8 @@
   }
 
   /* ==================== 路由 ==================== */
+  /* __CX_TEST_EXPORT_INJECTION_POINT__ */
+
   (function main() {
     startReporterHeartbeat();
     const path = location.pathname;

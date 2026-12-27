@@ -18,6 +18,21 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run JS policy & regression tests
+        shell: pwsh
+        run: |
+          node tests\js\auto_submit_policy.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests\js\p0_entries_integration.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests\js\epoch_and_claim_regression.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Install Android SDK 34 build-tools & platform
         shell: pwsh
         run: |
@@ -33,6 +48,7 @@ jobs:
             "src\com\whale\studyhelper\CardsEnc.java",
             "src\com\whale\studyhelper\ChaoxingModels.java",
             "src\com\whale\studyhelper\FishLog.java",
+            "src\com\whale\studyhelper\GmXhrSession.java",
             "src\com\whale\studyhelper\Gradients.java",
             "src\com\whale\studyhelper\Haptics.java",
             "src\com\whale\studyhelper\NetGuard.java",
@@ -46,6 +62,7 @@ jobs:
             "tests\CardsEncTest.java",
             "tests\ChaoxingModelsTest.java",
             "tests\FishLogTest.java",
+            "tests\GmXhrSessionTest.java",
             "tests\GradientsTest.java",
             "tests\NetGuardTest.java",
             "tests\SpringInterpolatorTest.java",
@@ -53,7 +70,7 @@ jobs:
             "tests\UiMotionTest.java"
           )
           javac --release 8 -encoding UTF-8 -classpath $plat -d build\test-classes @src @tests
-          foreach ($cls in @("CardsEncTest","ChaoxingModelsTest","FishLogTest","GradientsTest","NetGuardTest","SpringInterpolatorTest","ThemesTest","UiMotionTest")) {
+          foreach ($cls in @("CardsEncTest","ChaoxingModelsTest","FishLogTest","GmXhrSessionTest","GradientsTest","NetGuardTest","SpringInterpolatorTest","ThemesTest","UiMotionTest")) {
             Write-Host "Running $cls..."
             java -cp "build\test-classes;$plat" "com.whale.studyhelper.$cls"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

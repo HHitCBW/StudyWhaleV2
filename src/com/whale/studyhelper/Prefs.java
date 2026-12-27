@@ -179,8 +179,7 @@ public final class Prefs {
 
     public static String apiModel(Context c) {
         String v = sp(c).getString(K_API_MODEL, "deepseek-flash");
-        if (v == null || v.trim().isEmpty() || "deepseek-chat".equalsIgnoreCase(v.trim())) {
-            // 官方当前模型名：DeepSeek-V4.1-Flash → deepseek-flash；旧 deepseek-chat 自动升级
+        if (v == null || v.trim().isEmpty()) {
             return "deepseek-flash";
         }
         return v.trim();
