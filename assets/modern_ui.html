@@ -485,17 +485,168 @@
   @keyframes slideInLeft  { from { opacity: 0; transform: translate3d(-28px, 0, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
   @keyframes fadeSoft     { from { opacity: 0; transform: translate3d(0, 6px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
 
+  /* Welcome Splash + 共享元素 FLIP 缩放飞入左上角（先清文字再显主页，确保 0 重合 + 0px 精准接力） */
+  body.splash-active .app {
+    opacity: 0;
+  }
+  body.splash-revealing .app {
+    opacity: 1;
+    transition: opacity .36s ease .18s;
+  }
+  body.splash-active .view.active {
+    transform: translate3d(0, 12px, 0);
+  }
+  body.splash-revealing .view.active {
+    transform: translate3d(0, 0, 0);
+    transition: transform .42s cubic-bezier(0.22, 1, 0.36, 1) .18s;
+  }
+  body.splash-active .dock-wrap {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0);
+    transition: opacity .32s ease, transform .38s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  body.splash-revealing .dock-wrap {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    transition: opacity .36s ease .24s, transform .42s cubic-bezier(0.22, 1, 0.36, 1) .20s;
+  }
+  .brand-badge.handing-off {
+    opacity: 0 !important;
+  }
+  .welcome-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 32px 24px calc(26px + env(safe-area-inset-bottom, 0px));
+    background-color: var(--bg);
+    transition: background-color .34s ease .18s;
+    cursor: pointer;
+    user-select: none;
+  }
+  .welcome-overlay.leaving {
+    background-color: transparent;
+    pointer-events: none;
+  }
+  .welcome-overlay.gone {
+    display: none;
+  }
+  .welcome-center {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    transform: translateY(-18px);
+  }
+  .welcome-badge {
+    width: 88px;
+    height: 88px;
+    border-radius: 26px;
+    background: var(--soft-bg);
+    border: 1.5px solid var(--soft-stroke);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.06);
+    transform-origin: center center;
+    will-change: transform, box-shadow;
+    animation: welcomeBadgeIn .46s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .welcome-badge.flying {
+    animation: none;
+    box-shadow: none;
+    transition: transform .62s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .32s ease;
+  }
+  @keyframes welcomeBadgeIn {
+    from { opacity: 0; transform: scale(0.86) translate3d(0, 10px, 0); }
+    to   { opacity: 1; transform: scale(1) translate3d(0, 0, 0); }
+  }
+  /* 外层仅负责离场淡出，内层负责入场动画，避免 animation-fill-mode: both 覆盖离场 opacity/transform */
+  .welcome-copy {
+    margin-top: 22px;
+    will-change: opacity, transform;
+    transition: opacity .16s ease-out, transform .18s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .welcome-copy-inner {
+    animation: welcomeCopyIn .48s cubic-bezier(0.22, 1, 0.36, 1) .08s both;
+  }
+  .welcome-overlay.leaving .welcome-copy {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0);
+  }
+  @keyframes welcomeCopyIn {
+    from { opacity: 0; transform: translate3d(0, 10px, 0); }
+    to   { opacity: 1; transform: translate3d(0, 0, 0); }
+  }
+  .welcome-greeting {
+    font-size: 21px;
+    font-weight: 800;
+    color: var(--navy);
+    letter-spacing: -0.02em;
+    line-height: 1.3;
+  }
+  .welcome-sub {
+    font-size: 13px;
+    color: var(--muted);
+    margin-top: 6px;
+  }
+  .welcome-hint {
+    position: absolute;
+    left: 20px;
+    right: 20px;
+    bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+    text-align: center;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--muted);
+    opacity: 0;
+    transition: opacity .24s ease, transform .24s ease;
+    pointer-events: none;
+  }
+  .welcome-hint.show {
+    opacity: 0.85;
+  }
+  .welcome-overlay.leaving .welcome-hint {
+    opacity: 0 !important;
+    transform: translate3d(0, 6px, 0);
+    transition: opacity .14s ease-out, transform .16s ease-out;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
   }
 </style>
 </head>
-<body>
+<body class="splash-active">
+<!-- 启动欢迎页（中央放大鲸鱼 → 无缝缩小飞入首页左上角；首次启动底部小字提醒改名） -->
+<div class="welcome-overlay" id="welcomeOverlay" role="status" aria-live="polite" onclick="finishWelcomeTransition()">
+  <div class="welcome-center">
+    <div class="welcome-badge" id="welcomeBadge" aria-hidden="true">
+      <svg class="ic" width="50" height="50" viewBox="0 0 24 24" fill="none">
+        <path d="M3.5 15.2C6.4 15.2 9.1 13.3 11 10.2C12 8.5 13 6 13 4C13 7.2 14.9 9.8 18.2 9.8C19.8 9.8 21 9 21.7 8C21 12.5 17.8 15.7 13 16.7C10.4 17.3 7 17.7 3.5 15.2Z" fill="currentColor"/>
+        <path d="M13 4.3C12 2.5 9.5 1.8 7.5 2.4C9 3.6 10.2 5.2 10.9 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M4 19.6H20" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <div class="welcome-copy" id="welcomeCopy">
+      <div class="welcome-copy-inner">
+        <div class="welcome-greeting" id="welcomeGreeting">你好，大肥鱼</div>
+        <div class="welcome-sub" id="welcomeSub">欢迎回到网课小鲸鱼</div>
+      </div>
+    </div>
+  </div>
+  <div class="welcome-hint" id="welcomeHint">首次使用提示：随时可在右上角「设置」中自定义你的称呼</div>
+</div>
+
 <div class="app">
   <!-- 主顶栏 -->
   <div class="topbar" id="mainTopbar">
     <div class="brand">
-      <div class="brand-badge" aria-hidden="true">
+      <div class="brand-badge handing-off" id="brandBadge" aria-hidden="true">
         <svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none">
           <path d="M3.5 15.2C6.4 15.2 9.1 13.3 11 10.2C12 8.5 13 6 13 4C13 7.2 14.9 9.8 18.2 9.8C19.8 9.8 21 9 21.7 8C21 12.5 17.8 15.7 13 16.7C10.4 17.3 7 17.7 3.5 15.2Z" fill="currentColor"/>
           <path d="M13 4.3C12 2.5 9.5 1.8 7.5 2.4C9 3.6 10.2 5.2 10.9 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -951,6 +1102,10 @@ let noticeDismissed = false;
 let logExpanded = false;
 let homeLogExpanded = false;
 let toastTimer = null;
+let welcomeState = 'waiting'; // waiting -> showing -> flying -> done
+let welcomeAutoTimer = null;
+let welcomeFallbackTimer = null;
+let welcomeHintAcked = false;
 
 let state = {
   theme: 'claude',
@@ -979,6 +1134,7 @@ let state = {
   logs: '等待同步原生日志…',
   userName: '',
   userCode: '------',
+  firstLaunchHint: false,
   overlayOk: false,
   batteryOk: false,
   autoQuiz: true,
@@ -1445,16 +1601,115 @@ function esc(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+function getGreetingPrefix() {
+  const hr = new Date().getHours();
+  if (hr < 6) return '夜深了';
+  if (hr < 12) return '上午好';
+  if (hr < 14) return '中午好';
+  if (hr < 18) return '下午好';
+  return '晚上好';
+}
+
+function updateWelcomeContent() {
+  const greetEl = document.getElementById('welcomeGreeting');
+  const hintEl = document.getElementById('welcomeHint');
+  const displayName = (state.userName && state.userName.trim()) ? state.userName.trim() : '大肥鱼';
+  if (greetEl) greetEl.textContent = `${getGreetingPrefix()}，${displayName}`;
+  if (hintEl) {
+    const showHint = !!state.firstLaunchHint && !(state.userName && state.userName.trim());
+    hintEl.classList.toggle('show', showHint);
+    if (showHint && !welcomeHintAcked) {
+      welcomeHintAcked = true;
+      callNative('ackWelcomeHint', '');
+    }
+  }
+}
+
+function startWelcomeHold() {
+  if (welcomeState !== 'waiting') return;
+  welcomeState = 'showing';
+  if (welcomeFallbackTimer) { clearTimeout(welcomeFallbackTimer); welcomeFallbackTimer = null; }
+  updateWelcomeContent();
+  const holdMs = (state.firstLaunchHint && !(state.userName && state.userName.trim())) ? 1650 : 1150;
+  welcomeAutoTimer = setTimeout(() => finishWelcomeTransition(), holdMs);
+}
+
+function finishWelcomeTransition() {
+  if (welcomeState === 'flying' || welcomeState === 'done') return;
+  welcomeState = 'flying';
+  if (welcomeAutoTimer) { clearTimeout(welcomeAutoTimer); welcomeAutoTimer = null; }
+  if (welcomeFallbackTimer) { clearTimeout(welcomeFallbackTimer); welcomeFallbackTimer = null; }
+
+  const overlay = document.getElementById('welcomeOverlay');
+  const fromBadge = document.getElementById('welcomeBadge');
+  const toBadge = document.getElementById('brandBadge');
+  if (!overlay || !fromBadge || !toBadge) {
+    document.body.classList.remove('splash-active', 'splash-revealing');
+    welcomeState = 'done';
+    return;
+  }
+
+  const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const finishNow = () => {
+    if (welcomeState === 'done') return;
+    welcomeState = 'done';
+    toBadge.classList.remove('handing-off');
+    overlay.classList.add('gone');
+    document.body.classList.remove('splash-active', 'splash-revealing');
+  };
+
+  if (reduceMotion) {
+    finishNow();
+    return;
+  }
+
+  // 先清除入场动画再测量基准盒坐标，避免入场未播完时点击跳过导致落点偏移
+  fromBadge.classList.add('flying');
+  const fromRect = fromBadge.getBoundingClientRect();
+  document.body.classList.remove('splash-active');
+  document.body.classList.add('splash-revealing');
+  const toRect = toBadge.getBoundingClientRect();
+
+  const dx = (toRect.left + toRect.width / 2) - (fromRect.left + fromRect.width / 2);
+  const dy = (toRect.top + toRect.height / 2) - (fromRect.top + fromRect.height / 2);
+  const scale = fromRect.width > 0 ? (toRect.width / fromRect.width) : 0.43;
+
+  overlay.classList.add('leaving');
+  void fromBadge.offsetWidth;
+  fromBadge.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`;
+
+  let settled = false;
+  const doneOnce = () => {
+    if (settled) return;
+    settled = true;
+    finishNow();
+  };
+  fromBadge.addEventListener('transitionend', (e) => {
+    if (e.propertyName === 'transform') doneOnce();
+  }, { once: true });
+  setTimeout(doneOnce, 720);
+}
+
 window.__whaleSync = function(payload) {
   if (!payload) return;
   Object.assign(state, payload);
   applyTheme();
   renderAll();
+  if (welcomeState === 'waiting') {
+    startWelcomeHold();
+  } else if (welcomeState === 'showing') {
+    updateWelcomeContent();
+  }
 };
 
 applyTheme();
 updateDockSlider(0);
 renderAll();
+updateWelcomeContent();
+// 桌面/离线直接打开兜底：450ms 未收到原生同步则自动开始欢迎转场
+welcomeFallbackTimer = setTimeout(() => {
+  if (welcomeState === 'waiting') startWelcomeHold();
+}, 450);
 </script>
 </body>
 </html>

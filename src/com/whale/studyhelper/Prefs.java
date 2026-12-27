@@ -36,6 +36,8 @@ public final class Prefs {
     public static final String K_USER_NAME = "user_name";
     /** 手动深浅模式覆盖：auto / dark / light */
     public static final String K_DARK_MODE = "dark_mode_pref";
+    /** 欢迎页“首次启动可在设置页改名”的底部小字提示是否已展示过。 */
+    public static final String K_WELCOME_HINT_SHOWN = "welcome_hint_shown";
 
     private Prefs() {}
 
@@ -110,7 +112,18 @@ public final class Prefs {
     }
 
     public static void saveUserName(Context c, String name) {
-        sp(c).edit().putString(K_USER_NAME, name == null ? "" : name.trim()).apply();
+        String trimmed = name == null ? "" : name.trim();
+        SharedPreferences.Editor ed = sp(c).edit().putString(K_USER_NAME, trimmed);
+        if (!trimmed.isEmpty()) ed.putBoolean(K_WELCOME_HINT_SHOWN, true);
+        ed.apply();
+    }
+
+    public static boolean welcomeHintShown(Context c) {
+        return sp(c).getBoolean(K_WELCOME_HINT_SHOWN, false);
+    }
+
+    public static void markWelcomeHintShown(Context c) {
+        sp(c).edit().putBoolean(K_WELCOME_HINT_SHOWN, true).apply();
     }
 
     public static String darkModePref(Context c) {

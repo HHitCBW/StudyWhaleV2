@@ -82,6 +82,8 @@ final class ModernUiBridge {
         } else if ("saveUserName".equals(action)) {
             Prefs.saveUserName(ctx, arg);
             host.onToast("称呼已保存");
+        } else if ("ackWelcomeHint".equals(action)) {
+            Prefs.markWelcomeHintShown(ctx);
         } else if ("saveApi".equals(action)) {
             try {
                 JSONObject j = new JSONObject(arg);
@@ -214,6 +216,7 @@ final class ModernUiBridge {
 
             o.put("userName", Prefs.userName(ctx));
             o.put("userCode", Prefs.userCode(ctx));
+            o.put("firstLaunchHint", !Prefs.welcomeHintShown(ctx) && Prefs.userName(ctx).isEmpty());
             o.put("overlayOk", Settings.canDrawOverlays(ctx));
             PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
             o.put("batteryOk", pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName()));
