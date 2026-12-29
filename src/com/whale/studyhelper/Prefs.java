@@ -25,6 +25,21 @@ public final class Prefs {
     public static final String K_API_BACKUP_BASE = "api_backup_base";
     public static final String K_API_BACKUP_MODEL = "api_backup_model";
     public static final String K_API_BACKUP_KEY_ENC = "api_backup_key_enc";
+    /** 视觉多模态 AI 开关、基础地址、模型与 Keystore 加密后的视觉 API Key（仅图片题路由）。 */
+    public static final String K_API_VISION_ENABLED = "api_vision_enabled";
+    public static final String K_API_VISION_BASE = "api_vision_base";
+    public static final String K_API_VISION_MODEL = "api_vision_model";
+    public static final String K_API_VISION_KEY_ENC = "api_vision_key_enc";
+    /** 挂机护栏：静默允许时间窗开关及起止分钟数（0..1439）。 */
+    public static final String K_GUARD_QUIET_ENABLED = "guard_quiet_enabled";
+    public static final String K_GUARD_QUIET_START = "guard_quiet_start";
+    public static final String K_GUARD_QUIET_END = "guard_quiet_end";
+    /** 课程级策略覆写 JSON（courseKey -> { speed: int(0=默认/100..200), autoSubmit: -1/0/1 }）。 */
+    public static final String K_COURSE_OVERRIDES_JSON = "course_overrides_json";
+    /** 外置 DOM 选择器规则补丁 JSON（纯字符串选择器映射）。 */
+    public static final String K_DOM_RULES_JSON = "dom_rules_json";
+    /** 主页课程列表：隐藏已结课/已完成课程。 */
+    public static final String K_HIDE_FINISHED_COURSES = "hide_finished_courses";
     public static final String K_SPEED = "speed_percent";
     public static final String K_STUDY_URL = "study_url";
     public static final String K_STUDY_COURSE = "study_course";
@@ -212,8 +227,91 @@ public final class Prefs {
         sp(c).edit().putInt(K_GUARD_TIMER_MINUTES, clamped).apply();
     }
 
+    public static boolean guardQuietEnabled(Context c) {
+        return sp(c).getBoolean(K_GUARD_QUIET_ENABLED, false);
+    }
+
+    public static void saveGuardQuietEnabled(Context c, boolean on) {
+        sp(c).edit().putBoolean(K_GUARD_QUIET_ENABLED, on).apply();
+    }
+
+    public static int guardQuietStart(Context c) {
+        return GuardPolicy.clampMinute(sp(c).getInt(K_GUARD_QUIET_START, 23 * 60));
+    }
+
+    public static void saveGuardQuietStart(Context c, int min) {
+        sp(c).edit().putInt(K_GUARD_QUIET_START, GuardPolicy.clampMinute(min)).apply();
+    }
+
+    public static int guardQuietEnd(Context c) {
+        return GuardPolicy.clampMinute(sp(c).getInt(K_GUARD_QUIET_END, 7 * 60));
+    }
+
+    public static void saveGuardQuietEnd(Context c, int min) {
+        sp(c).edit().putInt(K_GUARD_QUIET_END, GuardPolicy.clampMinute(min)).apply();
+    }
+
     public static GuardPolicy.Config guardConfig(Context c) {
-        return new GuardPolicy.Config(guardWifiOnly(c), guardMinBattery(c), guardTimerMinutes(c));
+        return new GuardPolicy.Config(
+                guardWifiOnly(c),
+                guardMinBattery(c),
+                guardTimerMinutes(c),
+                guardQuietEnabled(c),
+                guardQuietStart(c),
+                guardQuietEnd(c));
+    }
+
+    public static boolean hideFinishedCourses(Context c) {
+        return sp(c).getBoolean(K_HIDE_FINISHED_COURSES, false);
+    }
+
+    public static void saveHideFinishedCourses(Context c, boolean hide) {
+        sp(c).edit().putBoolean(K_HIDE_FINISHED_COURSES, hide).apply();
+    }
+
+    public static String domRulesJson(Context c) {
+        String v = sp(c).getString(K_DOM_RULES_JSON, "");
+        return v == null ? "" : v.trim();
+    }
+
+    public static void saveDomRulesJson(Context c, String json) {
+        if (json == null || json.trim().isEmpty()) {
+            sp(c).edit().remove(K_DOM_RULES_JSON).apply();
+        } else {
+            sp(c).edit().putString(K_DOM_RULES_JSON, json.trim()).apply();
+        }
+    }
+
+    public static String courseOverridesJson(Context c) {
+        String v = sp(c).getString(K_COURSE_OVERRIDES_JSON, "{}");
+        return (v == null || v.trim().isEmpty()) ? "{}" : v.trim();
+    }
+
+    public static void saveCourseOverride(Context c, String courseKey, int speedPct, int autoSubmitMode) {
+        if (courseKey == null || courseKey.trim().isEmpty()) return;
+        try {
+            JSONObject root = new JSONObject(courseOverridesJson(c));
+            if (speedPct <= 0 && autoSubmitMode < 0) {
+                root.remove(courseKey);
+            } else {
+                JSONObject item = new JSONObject();
+                if (speedPct >= 100 && speedPct <= 200) item.put("speed", speedPct);
+                else item.put("speed", 0);
+                item.put("autoSubmit", autoSubmitMode); // -1=跟随全局, 0=仅暂存, 1=允许自动提交
+                root.put(courseKey, item);
+            }
+            sp(c).edit().putString(K_COURSE_OVERRIDES_JSON, root.toString()).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    public static JSONObject courseOverrideFor(Context c, String courseKey) {
+        if (courseKey == null || courseKey.trim().isEmpty()) return null;
+        try {
+            JSONObject root = new JSONObject(courseOverridesJson(c));
+            return root.optJSONObject(courseKey);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     public static boolean quizCacheEnabled(Context c) {
@@ -356,6 +454,68 @@ public final class Prefs {
                 && !apiBackupKey(c).isEmpty();
     }
 
+    public static boolean apiVisionEnabled(Context c) {
+        return sp(c).getBoolean(K_API_VISION_ENABLED, false);
+    }
+
+    public static void saveApiVisionEnabled(Context c, boolean on) {
+        sp(c).edit().putBoolean(K_API_VISION_ENABLED, on).apply();
+    }
+
+    public static String apiVisionBase(Context c) {
+        String v = sp(c).getString(K_API_VISION_BASE, "");
+        return v == null ? "" : v.trim();
+    }
+
+    public static String apiVisionModel(Context c) {
+        String v = sp(c).getString(K_API_VISION_MODEL, "");
+        return v == null ? "" : v.trim();
+    }
+
+    public static String apiVisionUrl(Context c) {
+        String base = apiVisionBase(c);
+        if (base.isEmpty()) return "";
+        return AiRouter.buildCompletionsUrl(base);
+    }
+
+    public static String apiVisionKey(Context c) {
+        String enc = sp(c).getString(K_API_VISION_KEY_ENC, "");
+        if (enc == null || enc.isEmpty()) return "";
+        try {
+            return SecretStore.decrypt(c, enc).trim();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static boolean saveApiVisionKey(Context c, String key) {
+        String k = key == null ? "" : key.trim();
+        SharedPreferences p = sp(c);
+        if (k.isEmpty()) {
+            p.edit().remove(K_API_VISION_KEY_ENC).apply();
+            return true;
+        }
+        try {
+            String e = SecretStore.encrypt(c, k);
+            p.edit().putString(K_API_VISION_KEY_ENC, e).apply();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static boolean hasVisionApiKey(Context c) {
+        String enc = sp(c).getString(K_API_VISION_KEY_ENC, "");
+        return enc != null && !enc.trim().isEmpty();
+    }
+
+    public static boolean hasValidVisionAi(Context c) {
+        return apiVisionEnabled(c)
+                && apiVisionBase(c).startsWith("https://")
+                && !apiVisionModel(c).isEmpty()
+                && !apiVisionKey(c).isEmpty();
+    }
+
     /** 清掉 2.5.x 托管额度遗留的本机缓存（地址/激活码/额度/模式），只保留自带 API Key 配置。 */
     public static void clearManagedCache(Context c) {
         sp(c).edit()
@@ -372,13 +532,28 @@ public final class Prefs {
 
     /** 内嵌刷课脚本读的 cxConfig JSON（localStorage）。 */
     public static String scriptConfigJson(Context c) {
+        return scriptConfigJson(c, "");
+    }
+
+    /** 支持按 courseKey 应用课程级倍速/自动提交覆写与外置 DOM 规则补丁的 cxConfig JSON。 */
+    public static String scriptConfigJson(Context c, String courseKey) {
         try {
+            int effSpeed = speedPercent(c);
+            boolean effAutoSubmit = autoSubmit(c);
+            JSONObject ov = courseOverrideFor(c, courseKey);
+            if (ov != null) {
+                int ovSpeed = ov.optInt("speed", 0);
+                if (ovSpeed >= 100 && ovSpeed <= 200) effSpeed = ovSpeed;
+                int ovSub = ov.optInt("autoSubmit", -1);
+                if (ovSub == 0) effAutoSubmit = false;
+                else if (ovSub == 1) effAutoSubmit = true;
+            }
             JSONObject o = new JSONObject();
-            o.put("speed", speedPercent(c) / 100.0);
+            o.put("speed", effSpeed / 100.0);
             o.put("autoVideo", true);
             o.put("autoAudio", true);
             o.put("autoWork", autoQuiz(c));
-            o.put("autoSubmit", autoSubmit(c));
+            o.put("autoSubmit", effAutoSubmit);
             o.put("autoJump", autoJump(c));
             o.put("answerIntervalMin", 0);
             o.put("answerIntervalMax", 0);
@@ -396,9 +571,16 @@ public final class Prefs {
             o.put("aiKey", key.isEmpty() ? "" : AI_KEY_PLACEHOLDER);
             o.put("aiUrl", apiUrl(c));
             o.put("aiModel", apiModel(c));
+            o.put("visionEnabled", apiVisionEnabled(c) && hasVisionApiKey(c) && apiVisionBase(c).startsWith("https://") && !apiVisionModel(c).isEmpty());
             o.put("useTiku", false);
             o.put("quizCacheEnabled", quizCacheEnabled(c));
             o.put("reportUrl", "");
+            String rulesRaw = domRulesJson(c);
+            if (!rulesRaw.isEmpty()) {
+                try {
+                    o.put("domRules", new JSONObject(rulesRaw));
+                } catch (Throwable ignored) {}
+            }
             return o.toString();
         } catch (Exception e) {
             return "{}";

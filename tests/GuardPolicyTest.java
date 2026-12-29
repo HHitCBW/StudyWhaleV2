@@ -110,6 +110,21 @@ public class GuardPolicyTest {
         check("pauseReasonText(STOP_TIMER_EXPIRED)",
                 "定时时长已到".equals(GuardPolicy.pauseReasonText(GuardPolicy.Decision.STOP_TIMER_EXPIRED)));
 
+        // 11b. 静默允许时间窗（跨午夜 23:00..07:00 与同日 08:00..18:00）
+        GuardPolicy.Config nightWin = new GuardPolicy.Config(false, 0, 0, true, 23 * 60, 7 * 60);
+        check("quiet window 23:30 inside -> RUN",
+                GuardPolicy.evaluate(nightWin, new GuardPolicy.Snapshot(true, 80, false, 10L, 23 * 60 + 30)) == GuardPolicy.Decision.RUN);
+        check("quiet window 02:15 inside -> RUN",
+                GuardPolicy.evaluate(nightWin, new GuardPolicy.Snapshot(true, 80, false, 10L, 2 * 60 + 15)) == GuardPolicy.Decision.RUN);
+        check("quiet window 14:00 outside -> PAUSE_OUTSIDE_WINDOW",
+                GuardPolicy.evaluate(nightWin, new GuardPolicy.Snapshot(true, 80, false, 10L, 14 * 60)) == GuardPolicy.Decision.PAUSE_OUTSIDE_WINDOW);
+        GuardPolicy.Config dayWin = new GuardPolicy.Config(false, 0, 0, true, 8 * 60, 18 * 60);
+        check("day window 10:00 inside -> RUN",
+                GuardPolicy.evaluate(dayWin, new GuardPolicy.Snapshot(true, 80, false, 10L, 10 * 60)) == GuardPolicy.Decision.RUN);
+        check("day window 20:00 outside -> PAUSE_OUTSIDE_WINDOW",
+                GuardPolicy.evaluate(dayWin, new GuardPolicy.Snapshot(true, 80, false, 10L, 20 * 60)) == GuardPolicy.Decision.PAUSE_OUTSIDE_WINDOW);
+        check("formatMinute 23:05", "23:05".equals(GuardPolicy.formatMinute(23 * 60 + 5)));
+
         // 12. Prefs 常量与方法签名检查
         check("Prefs.K_GUARD_WIFI_ONLY", "guard_wifi_only".equals(Prefs.K_GUARD_WIFI_ONLY));
         check("Prefs.K_GUARD_MIN_BATTERY", "guard_min_battery".equals(Prefs.K_GUARD_MIN_BATTERY));

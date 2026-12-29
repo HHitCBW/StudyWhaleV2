@@ -74,4 +74,69 @@ final class AiRouter {
             return bodyJson;
         }
     }
+
+    /** 检测请求体是否包含 OpenAI 兼容多模态图片内容（messages[].content[] 中存在 type == "image_url"）。 */
+    static boolean hasVisionContent(String bodyJson) {
+        if (bodyJson == null || bodyJson.trim().isEmpty()) return false;
+        if (!bodyJson.contains("image_url")) return false;
+        try {
+            Map<String, Object> obj = MiniJson.parseObject(bodyJson);
+            java.util.List<Object> msgs = MiniJson.asList(obj, "messages");
+            for (Object m : msgs) {
+                if (!(m instanceof Map)) continue;
+                @SuppressWarnings("unchecked")
+                Map<String, Object> mm = (Map<String, Object>) m;
+                Object content = mm.get("content");
+                if (!(content instanceof java.util.List)) continue;
+                @SuppressWarnings("unchecked")
+                java.util.List<Object> parts = (java.util.List<Object>) content;
+                for (Object part : parts) {
+                    if (!(part instanceof Map)) continue;
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> pm = (Map<String, Object>) part;
+                    if ("image_url".equals(MiniJson.asString(pm, "type", ""))) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /** 当未配置视觉模型或需要回退到纯文本模型时，将多模态 content 数组降级为纯文本字符串，防止纯文本接口 400。 */
+    static String downgradeVisionToText(String bodyJson) {
+        if (bodyJson == null || !bodyJson.contains("image_url")) return bodyJson;
+        try {
+            Map<String, Object> obj = MiniJson.parseObject(bodyJson);
+            java.util.List<Object> msgs = MiniJson.asList(obj, "messages");
+            boolean changed = false;
+            for (Object m : msgs) {
+                if (!(m instanceof Map)) continue;
+                @SuppressWarnings("unchecked")
+                Map<String, Object> mm = (Map<String, Object>) m;
+                Object content = mm.get("content");
+                if (!(content instanceof java.util.List)) continue;
+                @SuppressWarnings("unchecked")
+                java.util.List<Object> parts = (java.util.List<Object>) content;
+                StringBuilder sb = new StringBuilder();
+                for (Object part : parts) {
+                    if (!(part instanceof Map)) continue;
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> pm = (Map<String, Object>) part;
+                    if ("text".equals(MiniJson.asString(pm, "type", ""))) {
+                        String txt = MiniJson.asString(pm, "text", "");
+                        if (!txt.isEmpty()) {
+                            if (sb.length() > 0) sb.append('\n');
+                            sb.append(txt);
+                        }
+                    }
+                }
+                mm.put("content", sb.toString());
+                changed = true;
+            }
+            return changed ? MiniJson.stringify(obj) : bodyJson;
+        } catch (Throwable t) {
+            return bodyJson;
+        }
+    }
 }

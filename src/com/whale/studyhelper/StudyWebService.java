@@ -73,6 +73,8 @@ public class StudyWebService extends Service {
 
     public static final String ACTION_START = "com.whale.studyhelper.action.START_STUDY";
     public static final String ACTION_STOP = "com.whale.studyhelper.action.STOP_STUDY";
+    public static final String ACTION_TOGGLE_PAUSE = "com.whale.studyhelper.action.TOGGLE_PAUSE";
+    public static final String ACTION_RESUME_AFTER_CAPTCHA = "com.whale.studyhelper.action.RESUME_AFTER_CAPTCHA";
     public static final String ACTION_START_PLAN = "com.whale.studyhelper.action.START_PLAN";
     public static final String ACTION_PLAN_UPDATED = "com.whale.studyhelper.action.PLAN_UPDATED";
 
@@ -199,7 +201,7 @@ public class StudyWebService extends Service {
             public void run() {
                 if (s.webView == null) return;
                 try {
-                    String cfg = Prefs.scriptConfigJson(app);
+                    String cfg = Prefs.scriptConfigJson(app, StudyState.currentCourseKey);
                     JSONObject o = new JSONObject(cfg);
                     JSONObject patch = new JSONObject();
                     patch.put("minAccuracy", o.optDouble("minAccuracy", 0.8));
@@ -207,11 +209,13 @@ public class StudyWebService extends Service {
                     patch.put("aiKey", o.optString("aiKey", ""));
                     patch.put("aiUrl", o.optString("aiUrl", ""));
                     patch.put("aiModel", o.optString("aiModel", ""));
+                    patch.put("visionEnabled", o.optBoolean("visionEnabled", false));
                     patch.put("autoWork", o.optBoolean("autoWork", true));
                     patch.put("autoSubmit", o.optBoolean("autoSubmit", true));
                     patch.put("autoJump", o.optBoolean("autoJump", true));
                     patch.put("speed", o.optDouble("speed", 1.5));
                     patch.put("quizCacheEnabled", o.optBoolean("quizCacheEnabled", true));
+                    if (o.has("domRules")) patch.put("domRules", o.optJSONObject("domRules"));
                     patch.put("configVersion", s.configVersion.incrementAndGet());
                     String js = "(function(){try{localStorage.setItem('cxConfig'," + JSONObject.quote(cfg)
                             + ");if(window.__cxApplyConfig){window.__cxApplyConfig(" + patch.toString()
@@ -270,9 +274,9 @@ public class StudyWebService extends Service {
         };
     }
 
-    /** 播放中每秒累加看课时长（护栏或安全验证暂停期间不计入），每 60 秒落盘一次。 */
+    /** 播放中每秒累加看课时长（护栏、手动暂停或安全验证暂停期间不计入），每 60 秒落盘一次。 */
     private void tickFishLog() {
-        boolean pausedByGuard = !StudyState.guardPauseReason.isEmpty() || StudyState.captchaAlert;
+        boolean pausedByGuard = !StudyState.guardPauseReason.isEmpty() || StudyState.captchaAlert || StudyState.userPaused;
         if (StudyState.serviceRunning && !pausedByGuard
                 && StudyState.videoDur > 0 && !StudyState.videoPaused) {
             fishSecAccum++;
@@ -304,6 +308,47 @@ public class StudyWebService extends Service {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
             stoppedByUser = true;
+            StudyState.userPaused = false;
+            StudyTileService.requestRefresh(this);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_TOGGLE_PAUSE.equals(action)) {
+            if (webView != null && StudyState.serviceRunning) {
+                StudyState.userPaused = !StudyState.userPaused;
+                if (StudyState.userPaused) {
+                    StudyState.log("已手动暂停后台刷课");
+                    sendGuardPauseToJs(true, "手动暂停");
+                } else {
+                    StudyState.log("已手动恢复后台刷课");
+                    if (StudyState.guardPauseReason.isEmpty() && !StudyState.captchaAlert) {
+                        sendGuardPauseToJs(false, "");
+                    }
+                }
+                updateNotification(true);
+                StudyTileService.requestRefresh(this);
+                return START_STICKY;
+            }
+            startForeground(NOTIFICATION_ID, buildNotification());
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_RESUME_AFTER_CAPTCHA.equals(action)) {
+            StudyState.captchaAlert = false;
+            StudyState.captchaDetail = "";
+            StudyState.userPaused = false;
+            if (webView != null && StudyState.serviceRunning) {
+                StudyState.log("应用内安全验证完成，正在重载并恢复后台学习");
+                if (!StudyState.currentUrl.isEmpty() && !GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                    startStudyUrl(StudyState.currentUrl, StudyState.courseTitle, StudyState.chapterTitle, true);
+                } else if (StudyState.guardPauseReason.isEmpty()) {
+                    sendGuardPauseToJs(false, "");
+                }
+                updateNotification(true);
+                StudyTileService.requestRefresh(this);
+                return START_STICKY;
+            }
+            startForeground(NOTIFICATION_ID, buildNotification());
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -473,7 +518,9 @@ public class StudyWebService extends Service {
         } catch (Throwable ignored) {}
 
         long elapsedSec = Math.max(0L, (SystemClock.elapsedRealtime() - startedAt) / 1000L);
-        return new GuardPolicy.Snapshot(onWifi, batteryPct, isCharging, elapsedSec);
+        java.util.Calendar nowCal = java.util.Calendar.getInstance();
+        int minuteOfDay = nowCal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + nowCal.get(java.util.Calendar.MINUTE);
+        return new GuardPolicy.Snapshot(onWifi, batteryPct, isCharging, elapsedSec, minuteOfDay);
     }
 
     /**
@@ -501,13 +548,16 @@ public class StudyWebService extends Service {
             return false;
         }
 
-        if (dec == GuardPolicy.Decision.PAUSE_NO_WIFI || dec == GuardPolicy.Decision.PAUSE_LOW_BATTERY) {
+        if (dec == GuardPolicy.Decision.PAUSE_NO_WIFI
+                || dec == GuardPolicy.Decision.PAUSE_LOW_BATTERY
+                || dec == GuardPolicy.Decision.PAUSE_OUTSIDE_WINDOW) {
             String reason = GuardPolicy.pauseReasonText(dec);
             StudyState.guardPauseReason = reason;
             if (prev != dec) {
                 StudyState.log("护栏已暂停播放：" + reason);
                 sendGuardPauseToJs(true, reason);
                 updateNotification(true);
+                StudyTileService.requestRefresh(this);
             }
             return true;
         }
@@ -517,9 +567,10 @@ public class StudyWebService extends Service {
         boolean transitionedToRun = (prev != GuardPolicy.Decision.RUN);
         if (transitionedToRun) {
             StudyState.log("护栏条件已恢复，继续后台学习");
-            if (!StudyState.captchaAlert) {
+            if (!StudyState.captchaAlert && !StudyState.userPaused) {
                 sendGuardPauseToJs(false, "");
             }
+            StudyTileService.requestRefresh(this);
         }
         // 无论是否刚发生状态切换，只要当前处于 RUN 且不阻断网络，即排空所有挂起的延迟任务，避免 Wi-Fi 抖动竞态
         boolean drained = drainDeferredIfReady();
@@ -581,7 +632,7 @@ public class StudyWebService extends Service {
     }
 
     private void tickWatchdog() {
-        boolean pausedByGuardOrCaptcha = !StudyState.guardPauseReason.isEmpty() || StudyState.captchaAlert;
+        boolean pausedByGuardOrCaptcha = !StudyState.guardPauseReason.isEmpty() || StudyState.captchaAlert || StudyState.userPaused;
         Watchdog.Action action = watchdog.tick(
                 StudyState.serviceRunning,
                 pausedByGuardOrCaptcha,
@@ -1604,7 +1655,22 @@ public class StudyWebService extends Service {
         StudyState.scriptInjectedAt = System.currentTimeMillis();
         StudyState.currentUrl = url;
         String cfgLiteral = "{}";
-        try { cfgLiteral = JSONObject.quote(Prefs.scriptConfigJson(this)); } catch (Throwable ignored) {}
+        try { cfgLiteral = JSONObject.quote(Prefs.scriptConfigJson(this, StudyState.currentCourseKey)); } catch (Throwable ignored) {}
+        String mergedRulesJson = deviceProfile == null ? "{}" : deviceProfile.rulesJson;
+        String customDomRules = Prefs.domRulesJson(this);
+        if (!customDomRules.isEmpty()) {
+            try {
+                JSONObject merged = new JSONObject(mergedRulesJson);
+                JSONObject patchRules = new JSONObject(customDomRules);
+                Iterator<String> it = patchRules.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    String v = patchRules.optString(k, "");
+                    if (!v.isEmpty()) merged.put(k, v);
+                }
+                mergedRulesJson = merged.toString();
+            } catch (Throwable ignored) {}
+        }
         final long ep = rotateBridgeSession();
         if (ep <= 0L) return;
         final long cfgVer = configVersion.get();
@@ -1613,7 +1679,7 @@ public class StudyWebService extends Service {
                 + "localStorage.setItem('cxConfig'," + cfgLiteral + ");}catch(e){}"
                 + "window.__cxConfigVersion=" + cfgVer + ";"
                 + "window.__cxPlanMode=" + (planModeActive ? "true" : "false") + ";"
-                + "window.__cxRules=" + (deviceProfile == null ? "{}" : deviceProfile.rulesJson) + ";"
+                + "window.__cxRules=" + mergedRulesJson + ";"
                 + "window.__cxBridge={status:function(s){try{AndroidBridge.studyStatusRaw(__wt,String(s));}catch(e){}},"
                 + "log:function(m,l){try{AndroidBridge.studyLogRaw(__wt,String(m),String(l));}catch(e){}},"
                 + "progress:function(c,d,p){try{AndroidBridge.studyProgressRaw(__wt,c|0,d|0,!!p);}catch(e){}},"
@@ -1809,6 +1875,10 @@ public class StudyWebService extends Service {
         stop.setAction(ACTION_STOP);
         PendingIntent stopPi = PendingIntent.getService(this, 2, stop,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Intent togglePause = new Intent(this, StudyWebService.class);
+        togglePause.setAction(ACTION_TOGGLE_PAUSE);
+        PendingIntent pausePi = PendingIntent.getService(this, 3, togglePause,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         String title;
         if (StudyState.needLogin) {
@@ -1817,6 +1887,8 @@ public class StudyWebService extends Service {
             title = "检测到安全验证（已暂停）";
         } else if (!StudyState.guardPauseReason.isEmpty()) {
             title = "后台刷课已暂停";
+        } else if (StudyState.userPaused) {
+            title = "后台刷课已手动暂停";
         } else if (!StudyState.queueProgress.isEmpty()) {
             title = "小鲸鱼后台刷课中 · " + StudyState.queueProgress;
         } else {
@@ -1836,6 +1908,7 @@ public class StudyWebService extends Service {
                 .setShowWhen(false)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .addAction(0, StudyState.userPaused ? "继续刷课" : "暂停刷课", pausePi)
                 .addAction(0, "停止刷课", stopPi);
         return b.build();
     }
@@ -2329,9 +2402,35 @@ public class StudyWebService extends Service {
                     try { aiTarget = NetGuard.isSameAiOrigin(url, Prefs.apiBase(ctx)); } catch (Throwable ignored) {}
                     String primaryKey = aiTarget ? Prefs.apiKey(ctx) : null;
                     String attemptedBackupKey = null;
+                    String attemptedVisionKey = null;
+
+                    String reqUrl = url;
+                    String reqData = data;
+                    String reqKey = primaryKey;
+                    boolean routedToVision = false;
+
+                    if (aiTarget && AiRouter.hasVisionContent(data)) {
+                        if (Prefs.hasValidVisionAi(ctx)) {
+                            String vUrl = Prefs.apiVisionUrl(ctx);
+                            String vModel = Prefs.apiVisionModel(ctx);
+                            String vKey = Prefs.apiVisionKey(ctx);
+                            if (!vUrl.isEmpty() && !vKey.isEmpty() && NetGuard.isAllowedBridgeUrl(vUrl)) {
+                                reqUrl = vUrl;
+                                reqData = AiRouter.rewriteRequestBody(data, vUrl, vModel);
+                                reqKey = vKey;
+                                attemptedVisionKey = vKey;
+                                routedToVision = true;
+                                StudyState.log("检测到图片题，已自动路由至视觉模型：" + vModel);
+                            } else {
+                                reqData = AiRouter.downgradeVisionToText(data);
+                            }
+                        } else {
+                            reqData = AiRouter.downgradeVisionToText(data);
+                        }
+                    }
 
                     XhrOutcome outcome = executeSingleXhr(
-                            handle, method, url, data, safeHeaders, timeout, aiTarget, primaryKey, false);
+                            handle, method, reqUrl, reqData, safeHeaders, timeout, aiTarget, reqKey, routedToVision);
                     if (handle.isCancelled() || !xhrSession.isCurrent(reqEpoch)) return;
 
                     if (aiTarget
@@ -2344,8 +2443,9 @@ public class StudyWebService extends Service {
                                 && NetGuard.isAllowedBridgeUrl(backupUrl)) {
                             attemptedBackupKey = backupKey;
                             String reason = outcome.gotResponse ? ("HTTP " + outcome.code) : outcome.errTag;
-                            StudyState.log("主 AI 源异常(" + reason + ")，已自动切换备用源：" + backupModel);
-                            String backupBody = AiRouter.rewriteRequestBody(data, backupUrl, backupModel);
+                            StudyState.log((routedToVision ? "视觉 AI 源" : "主 AI 源") + "异常(" + reason + ")，已自动切换备用源：" + backupModel);
+                            String textData = routedToVision ? AiRouter.downgradeVisionToText(data) : data;
+                            String backupBody = AiRouter.rewriteRequestBody(textData, backupUrl, backupModel);
                             if (!handle.isCancelled() && !GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
                                 outcome = executeSingleXhr(
                                         handle, method, backupUrl, backupBody, safeHeaders,
@@ -2362,6 +2462,10 @@ public class StudyWebService extends Service {
                     if (aiTarget && (!outcome.gotResponse || outcome.code < 200 || outcome.code >= 300)) {
                         outText = AiProbe.redactSecret(outText, primaryKey);
                         outErr = AiProbe.redactSecret(outErr, primaryKey);
+                        if (attemptedVisionKey != null && !attemptedVisionKey.isEmpty()) {
+                            outText = AiProbe.redactSecret(outText, attemptedVisionKey);
+                            outErr = AiProbe.redactSecret(outErr, attemptedVisionKey);
+                        }
                         if (attemptedBackupKey != null && !attemptedBackupKey.isEmpty()) {
                             outText = AiProbe.redactSecret(outText, attemptedBackupKey);
                             outErr = AiProbe.redactSecret(outErr, attemptedBackupKey);

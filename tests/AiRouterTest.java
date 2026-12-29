@@ -118,6 +118,17 @@ public class AiRouterTest {
 
         String dsModelProxyOut = AiRouter.rewriteRequestBody(
                 dsBody, "https://openrouter.ai/api/v1/chat/completions", "deepseek/deepseek-r1");
+
+        // 5. 多模态视觉载荷检测与降级纯文本
+        String visionBody = "{\"model\":\"qwen-vl-max\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"求导\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}]}]}";
+        check("hasVisionContent true", AiRouter.hasVisionContent(visionBody));
+        check("hasVisionContent false on text", !AiRouter.hasVisionContent(dsBody));
+        String downgraded = AiRouter.downgradeVisionToText(visionBody);
+        check("downgradeVisionToText strips image_url", !AiRouter.hasVisionContent(downgraded));
+        Map<String, Object> downMap = MiniJson.parseObject(downgraded);
+        List<Object> downMsgs = MiniJson.asList(downMap, "messages");
+        check("downgradeVisionToText keeps text", downMsgs.size() == 1
+                && "求导".equals(MiniJson.asString((Map<String, Object>) downMsgs.get(0), "content", "")));
         Map<String, Object> dsModelProxyMap = MiniJson.parseObject(dsModelProxyOut);
         check("deepseek model on proxy preserves thinking", dsModelProxyMap.containsKey("thinking"));
         check("deepseek model on proxy replaced", "deepseek/deepseek-r1".equals(MiniJson.asString(dsModelProxyMap, "model", "")));

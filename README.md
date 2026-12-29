@@ -1,4 +1,4 @@
-# 网课小鲸鱼 StudyWhaleV2 (`v3.0.1`)
+# 网课小鲸鱼 StudyWhaleV2 (`v3.1.1`)
 
 > 安卓端学习通自动化学习辅助工具（MIT 开源）—— **纯离线现代 WebUI + 零第三方库依赖 + 整包仅 ~200 KB**。
 
@@ -62,7 +62,7 @@ App 内嵌官方扫码登录 → 自动读取课程与二级章节树 → 后台
 
 ## 安装与使用指南
 
-1. 从本仓库 [Releases](https://github.com/HHitCBW/StudyWhaleV2/releases) 下载最新 `StudyWhale-v3.0.1.apk` 并安装（支持 Android 8.0 / API 26 及以上）。
+1. 从本仓库 [Releases](https://github.com/HHitCBW/StudyWhaleV2/releases) 下载最新 `StudyWhale-v3.1.1.apk` 并安装（支持 Android 8.0 / API 26 及以上）。
 2. 打开应用，阅读首次使用说明后，进入右上角 **设置**：
    - 点击 **悬浮窗权限** → 允许「显示在其他应用上层」（后台防冻结必选）；
    - 点击 **忽略电池优化** → 加入后台运行白名单；
@@ -77,7 +77,7 @@ App 内嵌官方扫码登录 → 自动读取课程与二级章节树 → 后台
 
 ```text
 StudyWhaleV2/
-├─ AndroidManifest.xml            # v3.0.1 (versionCode=51, minSdk=26, targetSdk=34)
+├─ AndroidManifest.xml            # v3.1.1 (versionCode=52, minSdk=26, targetSdk=34)
 ├─ DESIGN.md                      # UI 设计规范（色板、排版、间距与 WCAG 对比度约束）
 ├─ build.ps1                      # 无 Gradle 纯原生极速构建脚本（aapt2 + javac + R8 + zipalign + apksigner）
 ├─ proguard-rules.pro             # R8 压缩与混淆保留规则
@@ -233,7 +233,7 @@ $env:STUDYWHALE_KEY_ALIAS = "studywhale-release"
 
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
-构建产物将输出至 `dist/StudyWhale-v3.0.1.apk`（Release 混淆后约 ~200 KB）。仓库同时附带 GitHub Actions 工作流（[`.github/workflows/build.yml`](./.github/workflows/build.yml)），每次推送自动执行全部 4 套 Node.js 测试、18 套 JVM 单元测试与 APK 构建验证。
+构建产物将输出至 `dist/StudyWhale-v3.1.1.apk`（Release 混淆后约 ~200 KB）。仓库同时附带 GitHub Actions 工作流（[`.github/workflows/build.yml`](./.github/workflows/build.yml)），每次推送自动执行全部 4 套 Node.js 测试、18 套 JVM 单元测试与 APK 构建验证。
 
 ---
 

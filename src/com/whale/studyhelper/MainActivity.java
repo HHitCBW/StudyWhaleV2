@@ -82,6 +82,7 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
     private static final String ISSUES_URL = "https://github.com/HHitCBW/StudyWhaleV2/issues";
     private static final int REQ_EXPORT_QUIZ_CACHE = 301;
     private static final int REQ_IMPORT_QUIZ_CACHE = 302;
+    private static final int REQ_IMPORT_DOM_RULES = 303;
 
     private int BG, SURFACE, STROKE, NAVY, INK, BLUE, ON_PRIMARY;
     private int SOFT_BG, SOFT_STROKE, SOFT_TEXT, INPUT_BG, INPUT_STROKE, RIPPLE;
@@ -267,6 +268,8 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             handleExportQuizCacheResult(uri);
         } else if (requestCode == REQ_IMPORT_QUIZ_CACHE) {
             handleImportQuizCacheResult(uri);
+        } else if (requestCode == REQ_IMPORT_DOM_RULES) {
+            handleImportDomRulesResult(uri);
         }
     }
 
@@ -641,20 +644,23 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
 
     @Override
     public void onTestAi(String slot, String base, String model, String key) {
-        final String safeSlot = "backup".equals(slot) ? "backup" : "primary";
+        final String safeSlot = "backup".equals(slot) ? "backup" : ("vision".equals(slot) ? "vision" : "primary");
         if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) {
             deliverAiTestResult(safeSlot, new AiProbe.Result(false, 0L, 0, "tls_or_network", "后台任务不可用"));
             return;
         }
         final String reqBase = (base != null && !base.trim().isEmpty())
                 ? base.trim()
-                : ("backup".equals(safeSlot) ? Prefs.apiBackupBase(this) : Prefs.apiBase(this));
+                : ("backup".equals(safeSlot) ? Prefs.apiBackupBase(this)
+                : ("vision".equals(safeSlot) ? Prefs.apiVisionBase(this) : Prefs.apiBase(this)));
         final String reqModel = (model != null && !model.trim().isEmpty())
                 ? model.trim()
-                : ("backup".equals(safeSlot) ? Prefs.apiBackupModel(this) : Prefs.apiModel(this));
+                : ("backup".equals(safeSlot) ? Prefs.apiBackupModel(this)
+                : ("vision".equals(safeSlot) ? Prefs.apiVisionModel(this) : Prefs.apiModel(this)));
         final String reqKey = (key != null && !key.trim().isEmpty())
                 ? key.trim()
-                : ("backup".equals(safeSlot) ? Prefs.apiBackupKey(this) : Prefs.apiKey(this));
+                : ("backup".equals(safeSlot) ? Prefs.apiBackupKey(this)
+                : ("vision".equals(safeSlot) ? Prefs.apiVisionKey(this) : Prefs.apiKey(this)));
 
         try {
             bgExecutor.execute(new Runnable() {
@@ -759,6 +765,12 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
     public int getQuizCacheCount() {
         QuizCacheStore store = quizCacheStore;
         return store == null ? 0 : store.size();
+    }
+
+    @Override
+    public int getQuizCacheTotalHits() {
+        QuizCacheStore store = quizCacheStore;
+        return store == null ? 0 : store.totalHits();
     }
 
     @Override
@@ -1002,6 +1014,308 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         StudyState.captchaAlert = false;
         StudyState.captchaDetail = "";
         syncModernShell();
+    }
+
+    @Override
+    public void onEditQuizCache(final String fp, final String answerText) {
+        if (fp == null || fp.trim().isEmpty() || answerText == null || answerText.trim().isEmpty()) {
+            toast("答案不能为空");
+            return;
+        }
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        final List<String> answers = splitAnswerLines(answerText);
+        bgExecutor.execute(new Runnable() {
+            @Override public void run() {
+                final boolean ok = ensureQuizStore().updateAnswer(fp, answers);
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (destroyed) return;
+                        toast(ok ? "题库答案已更新 ✓" : "更新失败：条目不存在");
+                        syncModernShell();
+                    }
+                });
+            }
+        });
+    }
+
+    @Override
+    public void onCommitReviewToCache(final String reviewId, final String answerText) {
+        if (reviewId == null || reviewId.trim().isEmpty() || answerText == null || answerText.trim().isEmpty()) {
+            toast("请先填写确认后的正确答案");
+            return;
+        }
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        final List<String> answers = splitAnswerLines(answerText);
+        bgExecutor.execute(new Runnable() {
+            @Override public void run() {
+                ReviewQueueStore rStore = ensureReviewStore();
+                ReviewQueueStore.ReviewItem item = rStore.getById(reviewId);
+                if (item == null) {
+                    ui.post(new Runnable() {
+                        @Override public void run() { if (!destroyed) toast("待复核条目不存在"); }
+                    });
+                    return;
+                }
+                String semType = QuizCacheStore.mapQuestionType(item.type);
+                boolean cached = false;
+                if (QuizCacheStore.isCacheableType(semType)) {
+                    QuizCacheStore.Entry e = new QuizCacheStore.Entry();
+                    e.fp = item.fp;
+                    e.type = semType;
+                    e.stem = item.stem;
+                    e.options = item.options;
+                    e.answer = answers;
+                    e.confidence = 1.0;
+                    cached = ensureQuizStore().put(e);
+                }
+                rStore.resolve(reviewId);
+                final boolean fCached = cached;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (destroyed) return;
+                        toast(fCached ? "已修订并入库到本地智能题库 ✓" : "主观题不入客观库，已标记为已处理");
+                        syncModernShell();
+                    }
+                });
+            }
+        });
+    }
+
+    private static List<String> splitAnswerLines(String raw) {
+        List<String> out = new ArrayList<String>();
+        if (raw == null) return out;
+        String[] parts = raw.split("\\r?\\n|\\|\\|");
+        for (String p : parts) {
+            String t = p.trim();
+            if (!t.isEmpty()) out.add(t);
+        }
+        return out;
+    }
+
+    @Override
+    public void onTogglePauseStudy() {
+        if (!StudyState.serviceRunning) {
+            toast("后台服务未运行");
+            return;
+        }
+        Intent it = new Intent(this, StudyWebService.class);
+        it.setAction(StudyWebService.ACTION_TOGGLE_PAUSE);
+        try {
+            startService(it);
+        } catch (Throwable ignored) {}
+        ui.postDelayed(new Runnable() {
+            @Override public void run() { if (!destroyed) syncModernShell(); }
+        }, 180L);
+    }
+
+    @Override
+    public void onImportDomRules() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/json", "text/plain"});
+            startActivityForResult(i, REQ_IMPORT_DOM_RULES);
+        } catch (Throwable t) {
+            toast("无法启动系统文件选择器");
+        }
+    }
+
+    private void handleImportDomRulesResult(final Uri uri) {
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        bgExecutor.execute(new Runnable() {
+            @Override public void run() {
+                String raw = "";
+                try {
+                    InputStream is = getContentResolver().openInputStream(uri);
+                    if (is != null) {
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        byte[] buf = new byte[4096];
+                        int n;
+                        int total = 0;
+                        while ((n = is.read(buf)) > 0) {
+                            total += n;
+                            if (total > DomRuleStore.MAX_JSON_BYTES + 1024) {
+                                is.close();
+                                ui.post(new Runnable() {
+                                    @Override public void run() { if (!destroyed) toast("规则文件超过 64 KB 上限"); }
+                                });
+                                return;
+                            }
+                            bos.write(buf, 0, n);
+                        }
+                        is.close();
+                        raw = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                    }
+                } catch (Throwable t) {
+                    ui.post(new Runnable() {
+                        @Override public void run() { if (!destroyed) toast("读取规则文件失败"); }
+                    });
+                    return;
+                }
+                final DomRuleStore.ParseResult res = DomRuleStore.parseAndValidate(raw);
+                if (res.ok) {
+                    Prefs.saveDomRulesJson(MainActivity.this, res.normalizedJson);
+                    StudyWebService.applyLive(MainActivity.this);
+                }
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (destroyed) return;
+                        toast(res.ok ? ("已导入 " + res.ruleCount + " 条 DOM 规则补丁 ✓") : ("规则校验失败：" + res.error));
+                        syncModernShell();
+                    }
+                });
+            }
+        });
+    }
+
+    @Override
+    public void onResetDomRules() {
+        Prefs.saveDomRulesJson(this, "");
+        StudyWebService.applyLive(this);
+        toast("已恢复内置默认 DOM 规则");
+        syncModernShell();
+    }
+
+    @Override
+    public void onOpenCaptchaOverlay() {
+        final String targetUrl = !StudyState.currentUrl.isEmpty() && NetGuard.isTrustedWebUrl(StudyState.currentUrl)
+                ? StudyState.currentUrl
+                : "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction";
+        final WebView wv = new WebView(this);
+        WebSettings ws = wv.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setAllowFileAccess(false);
+        ws.setAllowContentAccess(false);
+        ws.setUserAgentString(StudyWebService.DESKTOP_UA);
+        CookieManager.getInstance().setAcceptCookie(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                String u = request != null && request.getUrl() != null ? request.getUrl().toString() : "";
+                return !NetGuard.isTrustedWebUrl(u);
+            }
+        });
+        int hPx = Math.round(getResources().getDisplayMetrics().heightPixels * 0.56f);
+        wv.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, hPx));
+        wv.loadUrl(targetUrl);
+
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("应用内安全验证接管")
+                .setView(wv)
+                .setNeutralButton("刷新页面", null)
+                .setNegativeButton("取消", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        try { wv.destroy(); } catch (Throwable ignored) {}
+                    }
+                })
+                .setPositiveButton("验证完成并续刷", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
+                        try { wv.destroy(); } catch (Throwable ignored) {}
+                        StudyState.captchaAlert = false;
+                        StudyState.captchaDetail = "";
+                        if (StudyState.serviceRunning) {
+                            Intent it = new Intent(MainActivity.this, StudyWebService.class);
+                            it.setAction(StudyWebService.ACTION_RESUME_AFTER_CAPTCHA);
+                            try { startService(it); } catch (Throwable ignored) {}
+                        }
+                        toast("验证已完成，正在恢复后台刷课 ✓");
+                        syncModernShell();
+                    }
+                })
+                .create();
+        dlg.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(DialogInterface d) {
+                try { wv.destroy(); } catch (Throwable ignored) {}
+            }
+        });
+        dlg.show();
+        android.widget.Button refreshBtn = dlg.getButton(AlertDialog.BUTTON_NEUTRAL);
+        if (refreshBtn != null) {
+            refreshBtn.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) {
+                    wv.reload();
+                }
+            });
+        }
+    }
+
+    @Override
+    public void onRefreshDdl() {
+        if (!loggedIn) {
+            toast("请先扫码登录学习通");
+            return;
+        }
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        bgExecutor.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    String url = "https://mooc2-ans.chaoxing.com/mooc2-ans/work/stu/work?status=0";
+                    String ck = CookieManager.getInstance().getCookie(url);
+                    if (ck == null || ck.trim().isEmpty()) return;
+                    java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(10000);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestProperty("User-Agent", StudyWebService.DESKTOP_UA);
+                    conn.setRequestProperty("Cookie", ck);
+                    int code = conn.getResponseCode();
+                    if (code >= 200 && code < 300) {
+                        java.io.BufferedReader br = new java.io.BufferedReader(
+                                new java.io.InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
+                        StringBuilder sb = new StringBuilder();
+                        String line;
+                        while ((line = br.readLine()) != null && sb.length() < 300000) sb.append(line).append('\n');
+                        br.close();
+                        String html = sb.toString();
+                        org.json.JSONArray arr = new org.json.JSONArray();
+                        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                                "class=\"[^\"]*overHidden2[^\"]*\"[^>]*>\\s*([^<]{2,80})\\s*<").matcher(html);
+                        while (m.find() && arr.length() < 8) {
+                            String title = m.group(1).replaceAll("\\s+", " ").trim();
+                            if (!title.isEmpty()) {
+                                org.json.JSONObject item = new org.json.JSONObject();
+                                item.put("title", title);
+                                item.put("status", "未提交");
+                                arr.put(item);
+                            }
+                        }
+                        StudyState.ddlItemsJson = arr.toString();
+                    }
+                    conn.disconnect();
+                } catch (Throwable ignored) {}
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (!destroyed) syncModernShell();
+                    }
+                });
+            }
+        });
+    }
+
+    @Override
+    public void onOpenNotifSettings() {
+        try {
+            Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+            i.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+            startActivity(i);
+        } catch (Throwable t) {
+            toast("无法打开通知设置，请手动前往系统设置开启");
+        }
+    }
+
+    @Override
+    public void onOpenPowerSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS));
+        } catch (Throwable t) {
+            requestIgnoreBattery();
+        }
     }
 
     @Override

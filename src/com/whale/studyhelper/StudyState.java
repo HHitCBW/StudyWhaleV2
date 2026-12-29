@@ -32,6 +32,8 @@ public final class StudyState {
     public static volatile long lastQuizActivityAt = 0L;
     public static volatile String currentCourseKey = "";
     public static volatile String currentChapterId = "";
+    public static volatile boolean userPaused = false;
+    public static volatile String ddlItemsJson = "[]";
 
     private static final int MAX_LOGS = 80;
     private static final List<String> LOGS = Collections.synchronizedList(new ArrayList<String>());
@@ -94,6 +96,9 @@ public final class StudyState {
         String pause = guardPauseReason == null ? "" : guardPauseReason;
         if (!pause.isEmpty()) {
             return qp.isEmpty() ? pause : qp + " · " + pause;
+        }
+        if (userPaused) {
+            return qp.isEmpty() ? "已手动暂停（点通知栏继续）" : qp + " · 已手动暂停";
         }
         String p = progressShort();
         if (!qp.isEmpty()) p = qp + " · " + p;

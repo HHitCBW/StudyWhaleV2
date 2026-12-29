@@ -366,6 +366,43 @@ final class QuizCacheStore {
         return entries.size();
     }
 
+    /** 统计本地题库所有条目累计命中次数之和。 */
+    synchronized int totalHits() {
+        int sum = 0;
+        for (Entry e : entries.values()) {
+            if (e != null && e.hits > 0) {
+                sum += e.hits;
+            }
+        }
+        return sum;
+    }
+
+    /** 人工修订已有题库条目的答案（置信度提升为 1.0）。 */
+    synchronized boolean updateAnswer(String fp, List<String> newAnswers) {
+        if (fp == null || newAnswers == null || newAnswers.isEmpty()) return false;
+        String key = fp.trim();
+        Entry existing = entries.get(key);
+        if (existing == null) return false;
+        boolean isChoice = "single".equals(existing.type) || "multiple".equals(existing.type);
+        List<String> cleanAns = new ArrayList<String>();
+        for (String a : newAnswers) {
+            if (cleanAns.size() >= MAX_OPTIONS) break;
+            if (a == null) continue;
+            String s = isChoice ? stripOptionPrefix(a) : a.trim();
+            s = trimAndTruncate(s, MAX_OPTION_LEN);
+            if (!s.isEmpty()) cleanAns.add(s);
+        }
+        if (cleanAns.isEmpty()) return false;
+        existing.answer = cleanAns;
+        existing.confidence = 1.0;
+        long now = System.currentTimeMillis();
+        existing.updatedAt = now;
+        existing.lastUsedAt = Math.max(existing.lastUsedAt, now);
+        version++;
+        persist();
+        return true;
+    }
+
     synchronized String exportJson() {
         Map<String, Object> root = new LinkedHashMap<String, Object>();
         root.put("schemaVersion", Integer.valueOf(SCHEMA_VERSION));

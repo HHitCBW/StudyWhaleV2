@@ -152,6 +152,9 @@
         const cleanPatch = patch && typeof patch === 'object' ? Object.assign({}, patch) : {};
         bumpConfigVersion(cleanPatch);
         delete cleanPatch.configVersion;
+        if (cleanPatch.domRules && typeof cleanPatch.domRules === 'object') {
+          try { Object.assign(RULES, cleanPatch.domRules); } catch (e) {}
+        }
         Object.assign(CONFIG, cleanPatch);
         saveConfig(CONFIG);
       } catch (e) {}
@@ -1252,11 +1255,35 @@
         return;
       }
       const prompt = buildAIPrompt(q);
+      let userContent = prompt;
+      if (CONFIG.visionEnabled && q && q.el && typeof q.el.querySelectorAll === 'function') {
+        try {
+          const imgs = Array.from(q.el.querySelectorAll('img'));
+          const imgParts = [];
+          for (let i = 0; i < imgs.length && imgParts.length < 3; i++) {
+            const im = imgs[i];
+            const src = (im && (im.currentSrc || im.src || '')).trim();
+            if (!src) continue;
+            let finalUrl = '';
+            if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(src) && src.length <= 280000) {
+              finalUrl = src;
+            } else if (/^https:\/\//i.test(src)) {
+              finalUrl = src;
+            }
+            if (finalUrl) {
+              imgParts.push({ type: 'image_url', image_url: { url: finalUrl } });
+            }
+          }
+          if (imgParts.length > 0) {
+            userContent = [{ type: 'text', text: prompt }].concat(imgParts);
+          }
+        } catch (e) {}
+      }
       const dataObj = {
         model: CONFIG.aiModel,
         messages: [
           { role: 'system', content: '你是答题助手。只返回一个 JSON 对象，格式为 {"answer":"最终答案","confidence":0到1之间的数字}，不要输出 markdown、解释或任何多余文字。answer 的写法：单选写字母如 A；多选写字母组合如 ABD；判断写 正确 或 错误；填空多个空用 | 分隔；简答写完整答案。confidence 表示你对答案的把握，完全不会时填 0。' },
-          { role: 'user', content: prompt }
+          { role: 'user', content: userContent }
         ],
         temperature: 0.1,
         max_tokens: 600

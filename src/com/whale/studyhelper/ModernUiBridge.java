@@ -64,15 +64,27 @@ final class ModernUiBridge {
         List<ReviewQueueStore.ReviewItem> getReviewItems();
         List<QuizCacheStore.Entry> getQuizCacheEntries(String query);
         int getQuizCacheCount();
+        int getQuizCacheTotalHits();
         String getQuizCacheQuery();
         void onSearchQuizCache(String query);
         void onExportQuizCache();
         void onImportQuizCache();
         void onDeleteQuizCache(String fp);
         void onClearQuizCache();
+        void onEditQuizCache(String fp, String answerText);
+        void onCommitReviewToCache(String reviewId, String answerText);
         void onResolveReview(String id);
         void onClearReview();
         void onDismissCaptchaAlert();
+        void onOpenCaptchaOverlay();
+
+        // v3.1 新增：暂停/继续、DOM 规则、DDL、保活跳转
+        void onTogglePauseStudy();
+        void onImportDomRules();
+        void onResetDomRules();
+        void onRefreshDdl();
+        void onOpenNotifSettings();
+        void onOpenPowerSettings();
     }
 
     static void dispatchAction(Context ctx, Host host, String action, String arg) {
@@ -127,6 +139,8 @@ final class ModernUiBridge {
                 else if ("haptics".equals(k)) Prefs.saveHaptics(ctx, v);
                 else if ("quizCacheEnabled".equals(k)) Prefs.saveQuizCacheEnabled(ctx, v);
                 else if ("backupApiEnabled".equals(k)) Prefs.saveApiBackupEnabled(ctx, v);
+                else if ("visionApiEnabled".equals(k)) Prefs.saveApiVisionEnabled(ctx, v);
+                else if ("hideFinishedCourses".equals(k)) Prefs.saveHideFinishedCourses(ctx, v);
                 StudyWebService.applyLive(ctx);
             } catch (Throwable ignored) {}
         } else if ("setInt".equals(action)) {
@@ -147,7 +161,52 @@ final class ModernUiBridge {
                 if (j.has("wifiOnly")) Prefs.saveGuardWifiOnly(ctx, j.optBoolean("wifiOnly", false));
                 if (j.has("minBattery")) Prefs.saveGuardMinBattery(ctx, j.optInt("minBattery", 0));
                 if (j.has("timerMinutes")) Prefs.saveGuardTimerMinutes(ctx, j.optInt("timerMinutes", 0));
+                if (j.has("quietEnabled")) Prefs.saveGuardQuietEnabled(ctx, j.optBoolean("quietEnabled", false));
+                if (j.has("quietStart")) Prefs.saveGuardQuietStart(ctx, j.optInt("quietStart", 23 * 60));
+                if (j.has("quietEnd")) Prefs.saveGuardQuietEnd(ctx, j.optInt("quietEnd", 7 * 60));
             } catch (Throwable ignored) {}
+        } else if ("saveCourseOverride".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                String ck = j.optString("courseKey", "");
+                int sp = j.optInt("speed", 0);
+                int sub = j.optInt("autoSubmit", -1);
+                Prefs.saveCourseOverride(ctx, ck, sp, sub);
+                StudyWebService.applyLive(ctx);
+                host.onToast("课程专属策略已保存");
+            } catch (Throwable ignored) {}
+        } else if ("saveVisionApi".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                if (j.has("enabled")) Prefs.saveApiVisionEnabled(ctx, j.optBoolean("enabled", false));
+                String base = j.optString("base", "").trim();
+                String model = j.optString("model", "").trim();
+                String key = j.optString("key", "").trim();
+                if (!base.isEmpty()) {
+                    URI u = new URI(base);
+                    if (!"https".equalsIgnoreCase(u.getScheme()) || u.getHost() == null) {
+                        host.onToast("安全限制：视觉 API 地址必须为有效的 https:// 地址");
+                        return;
+                    }
+                    Prefs.sp(ctx).edit().putString(Prefs.K_API_VISION_BASE, base).apply();
+                } else if (j.has("base")) {
+                    Prefs.sp(ctx).edit().putString(Prefs.K_API_VISION_BASE, "").apply();
+                }
+                if (j.has("model")) Prefs.sp(ctx).edit().putString(Prefs.K_API_VISION_MODEL, model).apply();
+                if (!key.isEmpty()) {
+                    boolean ok = Prefs.saveApiVisionKey(ctx, key);
+                    host.onToast(ok ? "视觉模型与加密 Key 已保存" : "视觉 Key 加密保存失败");
+                } else {
+                    host.onToast("视觉模型配置已保存");
+                }
+                StudyWebService.applyLive(ctx);
+            } catch (Throwable t) {
+                host.onToast("视觉 API 地址格式无效，请填写完整的 https:// 地址");
+            }
+        } else if ("clearVisionApiKey".equals(action)) {
+            Prefs.saveApiVisionKey(ctx, "");
+            StudyWebService.applyLive(ctx);
+            host.onToast("已清除保存的视觉模型 Key");
         } else if ("saveUserName".equals(action)) {
             Prefs.saveUserName(ctx, arg);
             host.onToast("称呼已保存");
@@ -248,6 +307,30 @@ final class ModernUiBridge {
             host.onClearReview();
         } else if ("dismissCaptchaAlert".equals(action)) {
             host.onDismissCaptchaAlert();
+        } else if ("openCaptchaOverlay".equals(action)) {
+            host.onOpenCaptchaOverlay();
+        } else if ("togglePauseStudy".equals(action)) {
+            host.onTogglePauseStudy();
+        } else if ("editQuizCache".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                host.onEditQuizCache(j.optString("fp", ""), j.optString("answer", ""));
+            } catch (Throwable ignored) {}
+        } else if ("commitReviewToCache".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                host.onCommitReviewToCache(j.optString("id", ""), j.optString("answer", ""));
+            } catch (Throwable ignored) {}
+        } else if ("importDomRules".equals(action)) {
+            host.onImportDomRules();
+        } else if ("resetDomRules".equals(action)) {
+            host.onResetDomRules();
+        } else if ("refreshDdl".equals(action)) {
+            host.onRefreshDdl();
+        } else if ("openNotifSettings".equals(action)) {
+            host.onOpenNotifSettings();
+        } else if ("openPowerSettings".equals(action)) {
+            host.onOpenPowerSettings();
         } else if ("copyText".equals(action)) {
             try {
                 JSONObject j = new JSONObject(arg);
@@ -313,11 +396,23 @@ final class ModernUiBridge {
             // v3 实时队列、护栏与安全验证状态
             o.put("queueProgress", nonNull(StudyState.queueProgress));
             o.put("guardPauseReason", nonNull(StudyState.guardPauseReason));
+            o.put("userPaused", StudyState.userPaused);
             o.put("timerRemainingSec", StudyState.timerRemainingSec);
             o.put("captchaAlert", StudyState.captchaAlert);
             o.put("captchaDetail", nonNull(StudyState.captchaDetail));
             o.put("currentCourseKey", nonNull(StudyState.currentCourseKey));
             o.put("currentChapterId", nonNull(StudyState.currentChapterId));
+            o.put("hideFinishedCourses", Prefs.hideFinishedCourses(ctx));
+            try {
+                o.put("courseOverrides", new JSONObject(Prefs.courseOverridesJson(ctx)));
+            } catch (Throwable ignored) {
+                o.put("courseOverrides", new JSONObject());
+            }
+            try {
+                o.put("ddlItems", new JSONArray(nonNull(StudyState.ddlItemsJson).isEmpty() ? "[]" : StudyState.ddlItemsJson));
+            } catch (Throwable ignored) {
+                o.put("ddlItems", new JSONArray());
+            }
 
             // 学习计划摘要
             JSONObject planSummary = new JSONObject();
@@ -462,13 +557,16 @@ final class ModernUiBridge {
             o.put("overlayOk", Settings.canDrawOverlays(ctx));
             PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
             o.put("batteryOk", pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName()));
+            o.put("powerSaveOn", pm != null && pm.isPowerSaveMode());
+            android.app.NotificationManager nm = (android.app.NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            o.put("notifOk", nm == null || nm.areNotificationsEnabled());
             o.put("autoQuiz", Prefs.autoQuiz(ctx));
             o.put("autoSubmit", Prefs.autoSubmit(ctx));
             o.put("autoJump", Prefs.autoJump(ctx));
             o.put("haptics", Prefs.hapticsEnabled(ctx));
             o.put("threshold", Prefs.threshold(ctx));
 
-            // 主 AI 源与备用 AI 源（绝不下发明文 Key，仅下发非阻塞布尔存在标记）
+            // 主 AI 源、备用 AI 源与视觉多模态源（绝不下发明文 Key）
             o.put("apiBase", Prefs.apiBase(ctx));
             o.put("apiModel", Prefs.apiModel(ctx));
             o.put("hasApiKey", Prefs.hasApiKey(ctx));
@@ -476,12 +574,21 @@ final class ModernUiBridge {
             o.put("backupApiBase", Prefs.apiBackupBase(ctx));
             o.put("backupApiModel", Prefs.apiBackupModel(ctx));
             o.put("hasBackupApiKey", Prefs.hasBackupApiKey(ctx));
+            o.put("visionApiEnabled", Prefs.apiVisionEnabled(ctx));
+            o.put("visionApiBase", Prefs.apiVisionBase(ctx));
+            o.put("visionApiModel", Prefs.apiVisionModel(ctx));
+            o.put("hasVisionApiKey", Prefs.hasVisionApiKey(ctx));
 
-            // 挂机护栏与本地题库开关
+            // 挂机护栏、静默时间窗、DOM 规则与本地题库开关
             o.put("guardWifiOnly", Prefs.guardWifiOnly(ctx));
             o.put("guardMinBattery", Prefs.guardMinBattery(ctx));
             o.put("guardTimerMinutes", Prefs.guardTimerMinutes(ctx));
+            o.put("guardQuietEnabled", Prefs.guardQuietEnabled(ctx));
+            o.put("guardQuietStart", Prefs.guardQuietStart(ctx));
+            o.put("guardQuietEnd", Prefs.guardQuietEnd(ctx));
+            o.put("domRuleCount", DomRuleStore.countRules(Prefs.domRulesJson(ctx)));
             o.put("quizCacheEnabled", Prefs.quizCacheEnabled(ctx));
+            o.put("quizCacheTotalHits", host.getQuizCacheTotalHits());
 
             // 待复核队列（精简序列化）
             List<ReviewQueueStore.ReviewItem> reviewItems = host.getReviewItems();

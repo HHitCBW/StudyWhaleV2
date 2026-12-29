@@ -154,6 +154,15 @@ final class ReviewQueueStore {
         return out;
     }
 
+    synchronized ReviewItem getById(String id) {
+        if (id == null) return null;
+        String key = id.trim();
+        if (key.isEmpty()) return null;
+        int idx = indexById(key);
+        if (idx < 0) return null;
+        return copyOf(items.get(idx));
+    }
+
     synchronized boolean resolve(String id) {
         if (id == null) return false;
         String key = id.trim();
