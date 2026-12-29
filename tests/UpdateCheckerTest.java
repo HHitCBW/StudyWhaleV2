@@ -142,6 +142,34 @@ public class UpdateCheckerTest {
         check("toJson downloadUrl", updateAvail.downloadUrl.equals(MiniJson.asString(map, "downloadUrl", "")));
         check("toJson error", "".equals(MiniJson.asString(map, "error", "x")));
 
+        // 7. APK 资产解析、白名单与重定向域名校验
+        String withAssetJson = "{"
+                + "\"tag_name\":\"v3.2.0\","
+                + "\"name\":\"StudyWhale v3.2.0\","
+                + "\"body\":\"in-app update\","
+                + "\"html_url\":\"https://github.com/HHitCBW/StudyWhaleV2/releases/tag/v3.2.0\","
+                + "\"assets\":[{"
+                + "\"name\":\"StudyWhale-v3.2.0.apk\","
+                + "\"size\":231531,"
+                + "\"digest\":\"sha256:4194347552e6bad8490bddd9becab90dbaf38366a5e704fb532992045d32b183\","
+                + "\"browser_download_url\":\"https://github.com/HHitCBW/StudyWhaleV2/releases/download/v3.2.0/StudyWhale-v3.2.0.apk\""
+                + "}]}";
+        UpdateChecker.UpdateResult assetRes = UpdateChecker.parseAndCompare("3.1.1", withAssetJson);
+        check("assetRes hasUpdate", assetRes.ok && assetRes.hasUpdate);
+        check("assetRes apkUrl parsed",
+                "https://github.com/HHitCBW/StudyWhaleV2/releases/download/v3.2.0/StudyWhale-v3.2.0.apk".equals(assetRes.apkUrl));
+        check("assetRes sha256 parsed",
+                "4194347552e6bad8490bddd9becab90dbaf38366a5e704fb532992045d32b183".equals(assetRes.apkSha256));
+        check("assetRes size parsed", assetRes.apkSize == 231531L);
+        check("redirect github cdn allowed",
+                UpdateChecker.isAllowedDownloadRedirectUrl("https://objects.githubusercontent.com/github-production-release-asset/123"));
+        check("redirect release-assets cdn allowed",
+                UpdateChecker.isAllowedDownloadRedirectUrl("https://release-assets.githubusercontent.com/github-production-release-asset/123"));
+        check("redirect evil host rejected",
+                !UpdateChecker.isAllowedDownloadRedirectUrl("https://evil.com/StudyWhale.apk"));
+        check("redirect http rejected",
+                !UpdateChecker.isAllowedDownloadRedirectUrl("http://objects.githubusercontent.com/123"));
+
         System.out.println("RESULT passed=" + passed + " failed=" + failed);
         if (failed > 0) System.exit(1);
     }

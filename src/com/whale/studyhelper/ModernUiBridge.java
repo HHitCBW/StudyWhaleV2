@@ -58,6 +58,8 @@ final class ModernUiBridge {
         // AI 探测与更新检查
         void onTestAi(String slot, String base, String model, String key);
         void onCheckUpdate();
+        void onStartInAppUpdate(String apkUrl, String expectedSha256);
+        void onCancelInAppUpdate();
         void onOpenExternalUrl(String url);
 
         // 题库缓存、待复核队列与安全告警
@@ -289,6 +291,13 @@ final class ModernUiBridge {
             } catch (Throwable ignored) {}
         } else if ("checkUpdate".equals(action)) {
             host.onCheckUpdate();
+        } else if ("startInAppUpdate".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                host.onStartInAppUpdate(j.optString("apkUrl", ""), j.optString("apkSha256", ""));
+            } catch (Throwable ignored) {}
+        } else if ("cancelInAppUpdate".equals(action)) {
+            host.onCancelInAppUpdate();
         } else if ("openExternalUrl".equals(action)) {
             host.onOpenExternalUrl(nonNull(arg));
         } else if ("exportQuizCache".equals(action)) {

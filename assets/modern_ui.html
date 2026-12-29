@@ -3102,6 +3102,9 @@ function checkUpdate() {
   callNative('checkUpdate', '');
 }
 
+let lastUpdateApkUrl = '';
+let lastUpdateApkSha = '';
+
 window.__whaleUpdateResult = function(res) {
   const btn = document.getElementById('btnCheckUpdate');
   const box = document.getElementById('updateResultBox');
@@ -3117,9 +3120,59 @@ window.__whaleUpdateResult = function(res) {
     return;
   }
   lastUpdateUrl = String(res.downloadUrl || '');
+  lastUpdateApkUrl = String(res.apkUrl || '');
+  lastUpdateApkSha = String(res.apkSha256 || '');
+  const sizeKb = Number(res.apkSize) > 0 ? ` · ${(Number(res.apkSize) / 1024).toFixed(0)} KB` : '';
+  const actionsHtml = lastUpdateApkUrl
+    ? `<div class="grid-2" style="margin-top:8px">
+         <button type="button" class="btn btn-primary btn-sm" style="width:100%" id="btnStartInAppUpdate" onclick="startInAppUpdate()">应用内更新${sizeKb}</button>
+         <button type="button" class="btn btn-outline btn-sm" style="width:100%" onclick="openUpdateUrl()">浏览器下载</button>
+       </div>`
+    : `<button type="button" class="btn btn-primary btn-sm" style="margin-top:8px" onclick="openUpdateUrl()">前往下载</button>`;
   box.innerHTML = `<div style="font-weight:800;color:var(--navy)">发现新版本：${esc(res.latestVersion || res.title || '')}</div>
     ${res.notes ? `<div class="update-notes">${esc(res.notes)}</div>` : ''}
-    <button type="button" class="btn btn-primary btn-sm" onclick="openUpdateUrl()">前往下载</button>`;
+    ${actionsHtml}
+    <div id="inAppUpdateProg" style="display:none;margin-top:10px"></div>`;
+};
+
+function startInAppUpdate() {
+  if (!lastUpdateApkUrl) { openUpdateUrl(); return; }
+  const btn = document.getElementById('btnStartInAppUpdate');
+  if (btn) btn.disabled = true;
+  callNative('startInAppUpdate', JSON.stringify({ apkUrl: lastUpdateApkUrl, apkSha256: lastUpdateApkSha }));
+}
+
+function cancelInAppUpdate() {
+  callNative('cancelInAppUpdate', '');
+}
+
+window.__whaleUpdateProgress = function(ev) {
+  const wrap = document.getElementById('inAppUpdateProg');
+  const btn = document.getElementById('btnStartInAppUpdate');
+  if (!wrap || !ev) return;
+  wrap.style.display = 'block';
+  const st = String(ev.status || '');
+  if (st === 'downloading') {
+    const pct = Number(ev.progress) >= 0 ? Math.min(100, Number(ev.progress)) : 0;
+    const dlKb = Math.round((Number(ev.downloaded) || 0) / 1024);
+    const totKb = Math.round((Number(ev.total) || 0) / 1024);
+    const lbl = totKb > 0 ? `正在下载 ${pct}%（${dlKb} / ${totKb} KB）` : (ev.message || `正在下载（${dlKb} KB）…`);
+    wrap.innerHTML = `<div class="prog-meta" style="margin-bottom:5px"><span>${esc(lbl)}</span><button type="button" class="text-link-btn" onclick="cancelInAppUpdate()">取消</button></div>
+      <div class="progress-wrap" style="margin-bottom:0"><div class="progress-bar" style="width:${pct}%"></div></div>`;
+  } else if (st === 'ready') {
+    if (btn) btn.disabled = false;
+    wrap.innerHTML = `<div style="font-size:12.5px;font-weight:700;color:var(--ok)">${esc(ev.message || '下载校验完成，正在拉起系统安装…')}</div>`;
+  } else if (st === 'cancelled') {
+    if (btn) btn.disabled = false;
+    wrap.innerHTML = `<div style="font-size:12px;color:var(--muted)">已取消应用内下载</div>`;
+  } else {
+    if (btn) btn.disabled = false;
+    wrap.innerHTML = `<div style="font-size:12.5px;color:var(--danger);font-weight:600">${esc(ev.message || '下载失败')}</div>
+      <div style="margin-top:6px;display:flex;gap:8px">
+        <button type="button" class="btn btn-soft btn-xs" onclick="startInAppUpdate()">重试</button>
+        <button type="button" class="btn btn-outline btn-xs" onclick="openUpdateUrl()">改用浏览器下载</button>
+      </div>`;
+  }
 };
 
 function openUpdateUrl() {

@@ -3,6 +3,7 @@
 -keep class com.whale.studyhelper.MainActivity { <init>(); }
 -keep class com.whale.studyhelper.StudyWebService { <init>(); }
 -keep class com.whale.studyhelper.StudyTileService { <init>(); }
+-keep class com.whale.studyhelper.ApkUpdateProvider { <init>(); }
 
 # WebView 运行时通过反射按名字调用 @JavascriptInterface 方法：保留注解与这些方法的名字
 -keepattributes RuntimeVisibleAnnotations,AnnotationDefault,Signature,InnerClasses,EnclosingMethod

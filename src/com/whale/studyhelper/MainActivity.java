@@ -84,6 +84,10 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
     private static final int REQ_IMPORT_QUIZ_CACHE = 302;
     private static final int REQ_IMPORT_DOM_RULES = 303;
 
+    private final java.util.concurrent.atomic.AtomicBoolean updateDownloading = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile java.util.concurrent.atomic.AtomicBoolean updateCancelFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile boolean pendingApkInstall = false;
+
     private int BG, SURFACE, STROKE, NAVY, INK, BLUE, ON_PRIMARY;
     private int SOFT_BG, SOFT_STROKE, SOFT_TEXT, INPUT_BG, INPUT_STROKE, RIPPLE;
     private boolean darkMode;
@@ -216,6 +220,12 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         refreshUi();
         ui.removeCallbacks(uiTick);
         ui.post(uiTick);
+        if (pendingApkInstall) {
+            pendingApkInstall = false;
+            if (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls()) {
+                launchApkInstaller();
+            }
+        }
     }
 
     @Override
@@ -732,6 +742,114 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (Throwable t) {
             toast("无法打开外部浏览器，请手动访问 GitHub Releases");
+        }
+    }
+
+    private void deliverUpdateProgress(final String status, final int progress,
+                                       final long downloaded, final long total, final String message) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (destroyed || modernShell == null) return;
+                try {
+                    JSONObject j = new JSONObject();
+                    j.put("status", status);
+                    j.put("progress", progress);
+                    j.put("downloaded", downloaded);
+                    j.put("total", total);
+                    j.put("message", message == null ? "" : message);
+                    modernShell.evalJs("window.__whaleUpdateProgress && window.__whaleUpdateProgress(" + j.toString() + ");");
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    @Override
+    public void onStartInAppUpdate(final String apkUrl, final String expectedSha256) {
+        if (!UpdateChecker.isAllowedApkAssetUrl(apkUrl)) {
+            deliverUpdateProgress("error", 0, 0, 0, "安装包直链未通过官方白名单校验");
+            return;
+        }
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) {
+            deliverUpdateProgress("error", 0, 0, 0, "后台任务不可用");
+            return;
+        }
+        if (!updateDownloading.compareAndSet(false, true)) {
+            toast("正在下载更新包，请稍候…");
+            return;
+        }
+        final java.util.concurrent.atomic.AtomicBoolean cancel = new java.util.concurrent.atomic.AtomicBoolean(false);
+        updateCancelFlag = cancel;
+        deliverUpdateProgress("downloading", 0, 0, 0, "正在连接官方下载节点…");
+        bgExecutor.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    java.io.File dest = ApkUpdateProvider.apkFile(MainActivity.this);
+                    UpdateChecker.DownloadResult r = UpdateChecker.downloadApk(
+                            apkUrl, expectedSha256, dest, cancel,
+                            new UpdateChecker.DownloadListener() {
+                                @Override public void onProgress(int pct, long dl, long tot) {
+                                    deliverUpdateProgress("downloading", pct, dl, tot, "");
+                                }
+                            });
+                    if (r.cancelled) {
+                        deliverUpdateProgress("cancelled", 0, 0, 0, "已取消下载");
+                        return;
+                    }
+                    if (!r.ok) {
+                        deliverUpdateProgress("error", 0, 0, 0, r.error);
+                        return;
+                    }
+                    deliverUpdateProgress("ready", 100, dest.length(), dest.length(), "校验通过，正在拉起系统安装…");
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (!destroyed) requestInstallDownloadedApk();
+                        }
+                    });
+                } finally {
+                    updateDownloading.set(false);
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onCancelInAppUpdate() {
+        java.util.concurrent.atomic.AtomicBoolean c = updateCancelFlag;
+        if (c != null) c.set(true);
+    }
+
+    private void requestInstallDownloadedApk() {
+        java.io.File apk = ApkUpdateProvider.apkFile(this);
+        if (!apk.isFile()) {
+            toast("未找到已下载的安装包，请重试");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            pendingApkInstall = true;
+            toast("请允许「安装未知应用」，返回后将自动开始安装");
+            try {
+                Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(perm);
+            } catch (Throwable t) {
+                pendingApkInstall = false;
+                toast("无法跳转安装授权页，请在系统设置中手动允许本应用安装未知应用");
+            }
+            return;
+        }
+        launchApkInstaller();
+    }
+
+    private void launchApkInstaller() {
+        java.io.File apk = ApkUpdateProvider.apkFile(this);
+        if (!apk.isFile()) return;
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(ApkUpdateProvider.APK_URI, ApkUpdateProvider.APK_MIME);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Throwable t) {
+            toast("无法调起系统安装器：" + t.getClass().getSimpleName());
         }
     }
 
