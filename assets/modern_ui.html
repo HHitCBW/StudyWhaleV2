@@ -2905,12 +2905,6 @@ function toggleLogExpand() {
   if (box) box.classList.toggle('expanded', logExpanded);
   if (btn) btn.textContent = logExpanded ? '收起' : '展开';
 }
-function toggleBackupCard() {
-  backupCardOpen = !backupCardOpen;
-  document.getElementById('backupAiBody').classList.toggle('open', backupCardOpen);
-  document.getElementById('btnToggleBackupCard').setAttribute('aria-expanded', backupCardOpen ? 'true' : 'false');
-  document.getElementById('backupChevron').style.transform = backupCardOpen ? 'rotate(180deg)' : 'rotate(0deg)';
-}
 
 function syncPresetHighlight() {
   const curBase = document.getElementById('inApiBase').value.trim().replace(/\/+$/, '');

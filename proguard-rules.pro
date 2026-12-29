@@ -2,6 +2,7 @@
 # Manifest 中声明的组件：只需保留类名与无参构造函数（生命周期方法重写自框架，R8 会自动保留）
 -keep class com.whale.studyhelper.MainActivity { <init>(); }
 -keep class com.whale.studyhelper.StudyWebService { <init>(); }
+-keep class com.whale.studyhelper.StudyTileService { <init>(); }
 
 # WebView 运行时通过反射按名字调用 @JavascriptInterface 方法：保留注解与这些方法的名字
 -keepattributes RuntimeVisibleAnnotations,AnnotationDefault,Signature,InnerClasses,EnclosingMethod

@@ -1703,6 +1703,8 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         fetchingCourses = false;
         selectedCourse = null;
         courses.clear();
+        StudyState.ddlItemsJson = "[]";
+        StudyState.userPaused = false;
 
         // 清除学习计划持久化键与章节展开缓存，但不触碰 quiz_cache.json / review_queue.json
         studyPlan.clearAll();
@@ -1761,6 +1763,9 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
                 : "共 " + courses.size() + " 门课程，勾选整门加入队列或点「展开」细选章节。";
         StudyState.log("读取到 " + courses.size() + " 门课程");
         syncModernShell();
+        if (!courses.isEmpty()) {
+            onRefreshDdl();
+        }
     }
 
     // ---------------------------------------------------------------- 后台刷课启停 / 权限 / 反馈
