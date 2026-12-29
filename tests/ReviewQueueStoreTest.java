@@ -190,6 +190,50 @@ public class ReviewQueueStoreTest {
             ReviewQueueStore capReloaded = new ReviewQueueStore(capFile);
             check("reloaded FIFO cap == 300", capReloaded.size() == 300);
 
+            // 8. v3.1.2 #04 & #08：主观题个人笔记持久化找回 + 150 条全量检索、按题型筛选与分页
+            File extFile = new File(tmpDir, "review_ext.json");
+            ReviewQueueStore extStore = new ReviewQueueStore(extFile);
+            for (int i = 1; i <= 150; i++) {
+                boolean subj = (i % 3 == 0);
+                extStore.addOrUpdate(makeItem("", "efp_" + i,
+                        subj ? "近代史" : "计算机网络",
+                        "第" + i + "章",
+                        subj ? "4" : "0",
+                        "第" + i + "题：示例题干" + (i == 1 ? "早期唯一关键词ALPHA" : ""),
+                        null,
+                        "AI答案" + i,
+                        0.4,
+                        subj ? "subjective" : "low_confidence",
+                        5000L + i));
+            }
+            // 默认分页 30 条，总数 150
+            ReviewQueueStore.QueryResult page30 = extStore.query("", "all", 30);
+            check("150 items page30 shows 30 of 150",
+                    page30.totalAll == 150 && page30.totalMatched == 150 && page30.items.size() == 30);
+            // 直接搜最早第 1 条（位于 120 条之后）必须命中！
+            ReviewQueueStore.QueryResult foundOldest = extStore.query("早期唯一关键词ALPHA", "all", 30);
+            check("search finds earliest item beyond 120",
+                    foundOldest.totalAll == 150
+                            && foundOldest.totalMatched == 1
+                            && foundOldest.items.size() == 1
+                            && "efp_1".equals(foundOldest.items.get(0).fp));
+            // 按题型筛选：50 主观 + 100 客观
+            ReviewQueueStore.QueryResult onlySubj = extStore.query("", "subjective", 300);
+            ReviewQueueStore.QueryResult onlyObj = extStore.query("", "objective", 300);
+            check("typeFilter splits 50 subjective & 100 objective",
+                    onlySubj.totalMatched == 50 && onlyObj.totalMatched == 100);
+            // 保存主观题个人笔记并重启找回原文
+            String subjId = onlySubj.items.get(0).id;
+            check("updateNote persists personal note", extStore.updateNote(subjId, "这是我手工修订的主观题笔记原文"));
+            ReviewQueueStore extReloaded = new ReviewQueueStore(extFile);
+            ReviewQueueStore.ReviewItem noteItem = extReloaded.getById(subjId);
+            check("reloaded personal note matches verbatim",
+                    noteItem != null && "这是我手工修订的主观题笔记原文".equals(noteItem.userNote));
+            // 按固定 ID 处理最早一题后，总数为 149 且不重不漏
+            String oldestId = foundOldest.items.get(0).id;
+            check("resolve oldest item reduces total to 149",
+                    extReloaded.resolve(oldestId) && extReloaded.size() == 149 && extReloaded.getById(oldestId) == null);
+
             System.out.println("RESULT passed=" + passed + " failed=" + failed);
             if (failed > 0) System.exit(1);
         } finally {

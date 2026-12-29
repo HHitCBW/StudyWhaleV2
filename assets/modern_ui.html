@@ -967,7 +967,7 @@
     </div>
 
     <div class="notice" id="noticeBox">
-      <span>v3.1.1：修复了部分BUG，优化了使用体验。</span>
+      <span>v3.1.2：修复计划调序漏课、空选回填、隐藏结课误藏、假完成提示与主观题复核入库等核心问题。</span>
       <button type="button" class="notice-close" aria-label="关闭提示" onclick="dismissNotice()">
         <svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
       </button>
@@ -975,10 +975,22 @@
 
     <div class="ddl-strip" id="ddlStrip" onclick="openDdlSheet()">
       <div style="display:flex;align-items:center;gap:8px;min-width:0">
-        <span class="dot warn" style="flex-shrink:0"></span>
-        <span id="ddlStripText" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">检测到未交作业提醒</span>
+        <span class="dot warn" id="ddlStripDot" style="flex-shrink:0"></span>
+        <span id="ddlStripText" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">未交作业预览</span>
       </div>
       <span style="flex-shrink:0;font-weight:700">查看 ›</span>
+    </div>
+
+    <div class="warn-banner" id="runReportBanner" style="display:none;align-items:flex-start;flex-direction:column;gap:8px">
+      <div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:8px">
+        <div style="font-weight:700;font-size:13px;color:var(--navy)" id="runReportTitle">本轮学习结果</div>
+        <button type="button" class="text-link-btn" onclick="callNative('dismissRunReport')">关闭</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--ink);line-height:1.45" id="runReportMsg"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="btn btn-soft btn-xs" onclick="openRunReportSheet()">查看结果清单</button>
+        <button type="button" class="btn btn-primary btn-xs" id="btnRetryFailedPlan" style="display:none" onclick="callNative('retryFailedCourses')">重试失败课程</button>
+      </div>
     </div>
 
     <div class="warn-banner" id="permWarnBanner" style="display:none">
@@ -987,7 +999,7 @@
           <path d="M12 3l7 3v5.5c0 4.6-3 7.8-7 9.5-4-1.7-7-4.9-7-9.5V6l7-3z"/>
           <path d="M12 8.5v4M12 16h.01"/>
         </svg>
-        <span>未开启悬浮窗权限，后台息屏可能被系统暂停</span>
+        <span>未开启悬浮窗权限：启动后台刷课需先开启（拒绝后仍可查看课程与本地复核）</span>
       </div>
       <button type="button" class="btn btn-soft btn-sm" onclick="callNative('openOverlay')">去开启</button>
     </div>
@@ -1007,6 +1019,10 @@
       <div class="progress-wrap"><div class="progress-bar" id="progBar"></div></div>
       <div id="heroIdleBtns">
         <button type="button" class="btn btn-primary" id="btnStartStop" onclick="onStartStop()">开始刷课</button>
+        <div id="heroResumeBtns" class="grid-2" style="display:none;margin-top:8px">
+          <button type="button" class="btn btn-primary" id="btnResumePlan" onclick="onStartStop()">继续上次计划</button>
+          <button type="button" class="btn btn-outline" id="btnRestartPlan" onclick="callNative('restartPlanFromTop')">从头开始</button>
+        </div>
       </div>
       <div id="heroRunBtns" class="grid-2" style="display:none">
         <button type="button" class="btn btn-soft" id="btnPauseResume" onclick="callNative('togglePauseStudy')">暂停刷课</button>
@@ -1150,8 +1166,21 @@
             <button type="button" class="btn btn-outline btn-sm" id="btnClearReview" onclick="callNative('clearReview')">全部清空</button>
           </div>
         </div>
-        <div class="meta-row" style="margin-bottom:10px">主观题与低置信度客观题会自动暂存此处，方便你复查或手动补交。</div>
+        <div class="meta-row" style="margin-bottom:10px">主观题与低置信度客观题会自动暂存此处，支持全量搜索、按题型筛选与分批加载。</div>
+        <div class="search-wrap show" style="margin-bottom:8px">
+          <svg class="ic search-ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>
+          </svg>
+          <input class="input" id="inReviewSearch" type="search" aria-label="检索待复核题目" placeholder="搜索题干、课程、答案或个人笔记（检索全部队列）…"
+                 autocorrect="off" autocapitalize="none" spellcheck="false" oninput="onReviewSearchInput(this.value)" />
+        </div>
+        <div class="seg-row" id="reviewTypeSegs" style="margin-bottom:10px">
+          <button type="button" class="seg-btn active" data-rtype="all" onclick="setReviewTypeFilter('all')">全部</button>
+          <button type="button" class="seg-btn" data-rtype="objective" onclick="setReviewTypeFilter('objective')">客观题</button>
+          <button type="button" class="seg-btn" data-rtype="subjective" onclick="setReviewTypeFilter('subjective')">主观题</button>
+        </div>
         <div class="review-list" id="reviewList"></div>
+        <button type="button" class="btn btn-outline btn-sm" id="btnReviewLoadMore" style="display:none;width:100%;margin-top:10px" onclick="loadMoreReviews()">加载更多</button>
       </div>
     </div>
 
@@ -1419,7 +1448,7 @@
           <button type="button" role="switch" aria-checked="true" aria-label="自动答题开关" class="switch" id="swAutoQuiz" onclick="toggleBool('autoQuiz')"></button>
         </div>
         <div class="set-row">
-          <div class="set-main"><div class="set-t">自动提交</div><div class="set-s">达到正确率门槛后自动提交客观题（主观题永禁）</div></div>
+          <div class="set-main"><div class="set-t">自动提交</div><div class="set-s">全局唯一开关：开启且客观题平均置信度达标时自动提交，关闭则永不自动提交（主观题与独立作业始终不交）</div></div>
           <button type="button" role="switch" aria-checked="true" aria-label="自动提交开关" class="switch" id="swAutoSubmit" onclick="toggleBool('autoSubmit')"></button>
         </div>
         <div class="set-row">
@@ -1436,7 +1465,7 @@
         </div>
         <div style="padding-top:12px">
           <div class="card-hd" style="margin-bottom:4px">
-            <span class="set-t">自动提交正确率门槛</span>
+            <span class="set-t">自动提交置信度门槛（AI 自评，不代表得分）</span>
             <span class="pill tabular" id="thrValPill">80%</span>
           </div>
           <input type="range" id="rngThreshold" min="0" max="100" step="5" value="80"
@@ -1749,6 +1778,8 @@ let backupCardOpen = false;
 let userDarkOverride = null;
 let courseFilterText = '';
 let cacheSearchTimer = null;
+let reviewSearchTimer = null;
+let activeSheetKind = '';
 let noticeDismissed = false;
 let logExpanded = false;
 let homeLogExpanded = false;
@@ -1940,25 +1971,28 @@ function renderCourses() {
   } else {
     const q = courseFilterText.trim().toLowerCase();
     const overrides = (state.courseOverrides && typeof state.courseOverrides === 'object') ? state.courseOverrides : {};
+    let hiddenFinishedCount = 0;
     const list = all.filter(c => {
-      if (state.hideFinishedCourses && c.chaptersLoaded && Number(c.selectedCount) === 0 && !c.hasLockedChapters && !c.selected) {
+      if (state.hideFinishedCourses && c.isFinishedCourse) {
+        hiddenFinishedCount++;
         return false;
       }
       if (!q) return true;
       return String(c.title || '').toLowerCase().includes(q) || String(c.teacher || '').toLowerCase().includes(q);
     });
     if (!list.length) {
-      html = `<div class="meta-row" style="margin:0">没有匹配当前筛选条件的课程。</div>`;
+      html = `<div class="meta-row" style="margin:0">${hiddenFinishedCount > 0 ? `已隐藏 ${hiddenFinishedCount} 门已结课课程。` : '没有匹配当前筛选条件的课程。'}</div>`;
+      if (hiddenFinishedCount > 0) {
+        html += `<button type="button" class="btn btn-soft btn-sm" style="margin-top:8px" onclick="toggleHideFinished()">显示已隐藏的 ${hiddenFinishedCount} 门结课</button>`;
+      }
     } else {
       html = list.map(c => {
         const key = String(c.courseKey || '');
         const ov = overrides[key] || null;
         let ovBadge = '';
-        if (ov && (Number(ov.speed) >= 100 || Number(ov.autoSubmit) >= 0)) {
-          const spTxt = Number(ov.speed) >= 100 ? ((Number(ov.speed) / 100).toFixed(2).replace(/\.00$/, '.0') + 'x') : '';
-          const subTxt = Number(ov.autoSubmit) === 0 ? '仅暂存' : (Number(ov.autoSubmit) === 1 ? '自动交' : '');
-          const txt = [spTxt, subTxt].filter(Boolean).join('·');
-          if (txt) ovBadge = `<span class="micro-badge muted">${esc(txt)}</span>`;
+        if (ov && Number(ov.speed) >= 100) {
+          const spTxt = (Number(ov.speed) / 100).toFixed(2).replace(/\.00$/, '.0') + 'x';
+          ovBadge = `<span class="micro-badge muted">${esc(spTxt)}</span>`;
         }
         const chkState = c.checkState || (c.selected ? 'all' : 'none');
         const chkSvg = chkState === 'all' ? CHK_ALL_SVG : (chkState === 'partial' ? CHK_PART_SVG : CHK_NONE_SVG);
@@ -2056,6 +2090,12 @@ function renderCourses() {
           ${drawerHtml}
         </div>`;
       }).join('');
+      if (hiddenFinishedCount > 0) {
+        html += `<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 4px 2px;font-size:12px;color:var(--muted)">
+          <span>已隐藏 ${hiddenFinishedCount} 门已结课课程</span>
+          <button type="button" class="text-link-btn" onclick="toggleHideFinished()">全部显示</button>
+        </div>`;
+      }
     }
   }
 
@@ -2136,26 +2176,100 @@ function switchDashPane(name) {
   });
 }
 
+function isObjectiveReviewItem(it) {
+  if (!it) return false;
+  if (typeof it.cacheable === 'boolean') return it.cacheable;
+  const t = String(it.type || '').trim().toLowerCase();
+  return t === 'single' || t === 'multiple' || t === 'fill' || t === 'judge'
+    || t === '0' || t === '1' || t === '2' || t === '3';
+}
+
+function findReviewItemById(id) {
+  if (!id) return null;
+  const items = Array.isArray(state.reviewItems) ? state.reviewItems : [];
+  for (let i = 0; i < items.length; i++) {
+    if (items[i] && String(items[i].id || '') === String(id)) return items[i];
+  }
+  return null;
+}
+
+function onReviewSearchInput(val) {
+  clearTimeout(reviewSearchTimer);
+  reviewSearchTimer = setTimeout(() => {
+    const q = String(val || '').trim();
+    state.reviewQuery = q;
+    state.reviewLimit = 30;
+    callNative('setReviewFilter', JSON.stringify({
+      query: q,
+      typeFilter: state.reviewTypeFilter || 'all',
+      limit: 30
+    }));
+  }, 220);
+}
+
+function setReviewTypeFilter(tf) {
+  state.reviewTypeFilter = tf || 'all';
+  state.reviewLimit = 30;
+  renderReviewTab();
+  callNative('setReviewFilter', JSON.stringify({
+    query: state.reviewQuery || '',
+    typeFilter: state.reviewTypeFilter,
+    limit: 30
+  }));
+}
+
+function loadMoreReviews() {
+  const nextLimit = Math.min(300, Math.max(30, Number(state.reviewLimit || 30)) + 30);
+  state.reviewLimit = nextLimit;
+  callNative('setReviewFilter', JSON.stringify({
+    query: state.reviewQuery || '',
+    typeFilter: state.reviewTypeFilter || 'all',
+    limit: nextLimit
+  }));
+}
+
 function renderReviewTab() {
   const count = Number(state.reviewCount || 0);
   const items = Array.isArray(state.reviewItems) ? state.reviewItems : [];
+  const matchedCount = state.reviewMatchedCount != null ? Number(state.reviewMatchedCount) : items.length;
+  const curType = state.reviewTypeFilter || 'all';
   document.getElementById('tabReviewBtn').textContent = `待复核 (${count})`;
-  document.getElementById('reviewCountPill').textContent = `${count} 条`;
+  const pillEl = document.getElementById('reviewCountPill');
+  if (pillEl) {
+    pillEl.textContent = count > 0 ? `已展示 ${items.length} / ${matchedCount}` : '0 条';
+  }
   const clrBtn = document.getElementById('btnClearReview');
   if (clrBtn) clrBtn.disabled = count === 0;
+  const searchInp = document.getElementById('inReviewSearch');
+  if (searchInp && document.activeElement !== searchInp && typeof state.reviewQuery === 'string') {
+    if (searchInp.value !== state.reviewQuery) searchInp.value = state.reviewQuery;
+  }
+  document.querySelectorAll('#reviewTypeSegs .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.rtype === curType);
+  });
 
   const box = document.getElementById('reviewList');
   let html = '';
   if (!items.length) {
-    html = '<div class="meta-row" style="margin:2px 0">暂无待复核题目，自动答题遇到低置信度或主观题时会自动记录在这里。</div>';
+    html = count > 0
+      ? '<div class="meta-row" style="margin:2px 0">没有匹配当前搜索或筛选条件的待复核题目。</div>'
+      : '<div class="meta-row" style="margin:2px 0">暂无待复核题目，自动答题遇到低置信度或主观题时会自动记录在这里。</div>';
   } else {
-    html = items.map((it, idx) => {
+    html = items.map((it) => {
+      const rid = String(it.id || '');
+      const isObj = isObjectiveReviewItem(it);
       const tLbl = QTYPE_LABEL[it.type] || (it.type || '题目');
       const loc = [it.courseTitle, it.chapterTitle].filter(Boolean).join(' · ') || '学习测验';
       const opts = Array.isArray(it.options) && it.options.length
         ? '<div class="q-opts">' + it.options.map(op => `<div>${esc(op)}</div>`).join('') + '</div>'
         : '';
       const confPct = Math.round(Math.max(0, Math.min(1, Number(it.confidence) || 0)) * 100);
+      const noteHtml = it.userNote
+        ? `<div class="ai-ans-box" style="margin-top:6px;border-color:var(--soft-stroke)"><div class="ai-ans-lbl">个人笔记</div><div>${esc(it.userNote)}</div></div>`
+        : '';
+      const primaryActBtn = isObj
+        ? `<button type="button" class="btn btn-soft btn-xs" data-ract="editCommit" data-id="${esc(rid)}">修订并入库</button>`
+        : `<button type="button" class="btn btn-soft btn-xs" data-ract="editNote" data-id="${esc(rid)}">${it.userNote ? '编辑笔记' : '保存个人笔记'}</button>`;
       return `<div class="review-card">
         <div class="q-meta">
           <span class="micro-badge">${esc(tLbl)}</span>
@@ -2168,10 +2282,11 @@ function renderReviewTab() {
           <div class="ai-ans-lbl tabular">AI 参考答案 · 置信度 ${confPct}%</div>
           <div>${esc(it.aiAnswer || '暂无参考答案')}</div>
         </div>
+        ${noteHtml}
         <div class="q-actions">
-          <button type="button" class="btn btn-soft btn-xs" data-ract="editCommit" data-idx="${idx}">修订并入库</button>
-          <button type="button" class="btn btn-outline btn-xs" data-ract="copy" data-idx="${idx}">复制</button>
-          <button type="button" class="btn btn-outline btn-xs" data-ract="resolve" data-id="${esc(it.id || '')}">已处理</button>
+          ${primaryActBtn}
+          <button type="button" class="btn btn-outline btn-xs" data-ract="copy" data-id="${esc(rid)}">复制</button>
+          <button type="button" class="btn btn-outline btn-xs" data-ract="resolve" data-id="${esc(rid)}">已处理</button>
         </div>
       </div>`;
     }).join('');
@@ -2180,30 +2295,38 @@ function renderReviewTab() {
     box.innerHTML = html;
     box.dataset.lastHtml = html;
   }
+  const moreBtn = document.getElementById('btnReviewLoadMore');
+  if (moreBtn) {
+    const remain = Math.max(0, matchedCount - items.length);
+    moreBtn.style.display = remain > 0 ? 'block' : 'none';
+    moreBtn.textContent = `加载更多（剩余 ${remain} 条）`;
+  }
 }
 
 document.getElementById('reviewList').addEventListener('click', (e) => {
   const el = e.target.closest('[data-ract]');
   if (!el) return;
   const act = el.dataset.ract;
+  const id = el.dataset.id || '';
+  if (!id) return;
   if (act === 'copy') {
-    const idx = Number(el.dataset.idx);
-    const it = (state.reviewItems || [])[idx];
+    const it = findReviewItemById(id);
     if (it) {
-      const text = it.aiAnswer || '';
+      const text = it.userNote || it.aiAnswer || '';
       if (window.WhaleUi && window.__uiToken) {
-        callNative('copyText', JSON.stringify({ label: '参考答案', text }));
+        callNative('copyText', JSON.stringify({ label: it.userNote ? '个人笔记' : '参考答案', text }));
       } else {
-        showUiToast('已复制参考答案');
+        showUiToast('已复制内容');
       }
     }
   } else if (act === 'resolve') {
-    const id = el.dataset.id || '';
-    if (id) callNative('resolveReview', id);
+    callNative('resolveReview', id);
   } else if (act === 'editCommit') {
-    const idx = Number(el.dataset.idx);
-    const it = (state.reviewItems || [])[idx];
+    const it = findReviewItemById(id);
     if (it) openReviewCommitSheet(it);
+  } else if (act === 'editNote') {
+    const it = findReviewItemById(id);
+    if (it) openReviewNoteSheet(it);
   }
 });
 
@@ -2415,7 +2538,7 @@ function renderSettings() {
   // 方案 B 首页摘要更新
   const spTxt = (state.speed / 100).toFixed(2).replace(/\.00$/, '.0') + 'x';
   const sStrat = document.getElementById('sumStrategy');
-  if (sStrat) sStrat.textContent = `${spTxt} 倍速 · ${state.autoSubmit ? '自动交 ≥' + state.threshold + '%' : '仅填不交'} · ${state.quizCacheEnabled !== false ? '缓存开' : '缓存关'}`;
+  if (sStrat) sStrat.textContent = `${spTxt} 倍速 · ${state.autoSubmit ? '自动交开(置信≥' + state.threshold + '%)' : '自动交关'} · ${state.quizCacheEnabled !== false ? '缓存开' : '缓存关'}`;
   const sAi = document.getElementById('sumAi');
   const sAiPill = document.getElementById('sumAiPill');
   if (sAi) {
@@ -2518,14 +2641,52 @@ function renderAll() {
   document.getElementById('runDot').className = 'dot' + (!state.running ? '' : (isPaused ? ' warn' : ' live pulse'));
   document.getElementById('courseMeta').textContent = state.course;
 
-  // DDL 紧凑提醒条
+  // 未交作业预览条：登录后固定可见，明确区分同步中 / 失败 / 0 条 / 最多 8 条预览
   const ddlStrip = document.getElementById('ddlStrip');
   const ddlItems = Array.isArray(state.ddlItems) ? state.ddlItems : [];
+  const ddlStatus = String(state.ddlStatus || 'idle');
   if (ddlStrip) {
-    ddlStrip.classList.toggle('show', ddlItems.length > 0);
+    ddlStrip.classList.toggle('show', !!state.loggedIn || ddlItems.length > 0);
     const dTxt = document.getElementById('ddlStripText');
-    if (dTxt && ddlItems.length > 0) {
-      dTxt.textContent = `${ddlItems.length} 项未交作业提醒 · ${ddlItems[0].title || ''}`;
+    const dDot = document.getElementById('ddlStripDot');
+    if (dDot) {
+      dDot.className = 'dot ' + (ddlStatus === 'error' ? 'warn' : (ddlItems.length > 0 ? 'warn' : 'live'));
+    }
+    if (dTxt) {
+      if (ddlStatus === 'loading') {
+        dTxt.textContent = '正在同步未交作业预览…';
+      } else if (ddlStatus === 'error') {
+        dTxt.textContent = ddlItems.length > 0
+          ? `未交作业预览（同步失败，显示旧数据 ${ddlItems.length} 条）`
+          : `未交作业同步失败 · 点击重试`;
+      } else if (ddlItems.length > 0) {
+        const moreMark = state.ddlHasMore ? '+' : '';
+        dTxt.textContent = `未交作业预览（前 ${ddlItems.length}${moreMark} 条）· ${ddlItems[0].title || ''}`;
+      } else if (ddlStatus === 'ok') {
+        dTxt.textContent = '未交作业预览 · 暂无未交作业';
+      } else {
+        dTxt.textContent = '未交作业预览 · 点击同步';
+      }
+    }
+  }
+  const sheetBd = document.getElementById('sheetBackdrop');
+  if (sheetBd && sheetBd.classList.contains('open') && activeSheetKind === 'ddl') {
+    renderDdlSheetBody();
+  }
+
+  // 上次计划运行结果摘要卡（有失败/受阻项或有结果时展示，避免只靠日志追溯）
+  const repBanner = document.getElementById('runReportBanner');
+  const rep = state.lastRunReport && typeof state.lastRunReport === 'object' ? state.lastRunReport : null;
+  if (repBanner) {
+    const showRep = !state.running && !!rep && (Number(rep.finishedAt || 0) > 0 || Number(rep.issueCount || 0) > 0);
+    repBanner.style.display = showRep ? 'flex' : 'none';
+    if (showRep) {
+      const rTitle = document.getElementById('runReportTitle');
+      const rMsg = document.getElementById('runReportMsg');
+      const rRetry = document.getElementById('btnRetryFailedPlan');
+      if (rTitle) rTitle.textContent = rep.summaryTitle || '本轮学习结果';
+      if (rMsg) rMsg.textContent = rep.summaryMessage || '';
+      if (rRetry) rRetry.style.display = rep.hasIssues ? 'inline-flex' : 'none';
     }
   }
 
@@ -2578,7 +2739,34 @@ function renderAll() {
   if (idleBtns) idleBtns.style.display = state.running ? 'none' : 'block';
   if (runBtns) runBtns.style.display = state.running ? 'grid' : 'none';
   const btn = document.getElementById('btnStartStop');
-  if (btn) btn.innerHTML = PLAY_SVG + '<span>开始刷课</span>';
+  const resumeBtns = document.getElementById('heroResumeBtns');
+  const planCount = (state.planSummary && Number(state.planSummary.selectedCourseCount)) || 0;
+  const hasResume = !!(state.planSummary && state.planSummary.hasResumeProgress && planCount > 0);
+  const courseListLen = Array.isArray(state.courses) ? state.courses.length : 0;
+  if (!state.running && btn && resumeBtns) {
+    if (state.loggedIn && hasResume) {
+      btn.style.display = 'none';
+      resumeBtns.style.display = 'grid';
+      const rBtn = document.getElementById('btnResumePlan');
+      if (rBtn) rBtn.innerHTML = PLAY_SVG + '<span>继续上次计划</span>';
+    } else {
+      btn.style.display = 'inline-flex';
+      resumeBtns.style.display = 'none';
+      if (!state.loggedIn) {
+        btn.className = 'btn btn-primary';
+        btn.innerHTML = '<span>登录学习通（扫码）</span>';
+      } else if (courseListLen === 0) {
+        btn.className = 'btn btn-soft';
+        btn.innerHTML = '<span>同步课程列表</span>';
+      } else if (planCount === 0) {
+        btn.className = 'btn btn-outline';
+        btn.innerHTML = '<span>请先在下方选择课程或章节</span>';
+      } else {
+        btn.className = 'btn btn-primary';
+        btn.innerHTML = PLAY_SVG + `<span>开始刷课（共 ${planCount} 门）</span>`;
+      }
+    }
+  }
   const pauseBtn = document.getElementById('btnPauseResume');
   if (pauseBtn) pauseBtn.textContent = state.userPaused ? '继续刷课' : '暂停刷课';
   const stopBtn = document.getElementById('btnStopRunning');
@@ -2689,17 +2877,51 @@ window.__whaleHandleBack = function() {
 };
 
 /* v3.1 统一 Bottom Sheet 控制 */
-function openSheet(title, bodyHtml) {
+function openSheet(title, bodyHtml, kind) {
   const t = document.getElementById('sheetTitle');
   const b = document.getElementById('sheetBody');
   const bd = document.getElementById('sheetBackdrop');
+  activeSheetKind = kind || '';
   if (t) t.textContent = title || '详情';
   if (b) b.innerHTML = bodyHtml || '';
   if (bd) bd.classList.add('open');
 }
 function closeSheet() {
+  activeSheetKind = '';
   const bd = document.getElementById('sheetBackdrop');
   if (bd) bd.classList.remove('open');
+}
+
+function fmtClockTs(ms) {
+  const n = Number(ms || 0);
+  if (n <= 0) return '尚未同步';
+  const d = new Date(n);
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
+function openRunReportSheet() {
+  const rep = state.lastRunReport && typeof state.lastRunReport === 'object' ? state.lastRunReport : null;
+  if (!rep) { showUiToast('暂无上次运行结果'); return; }
+  const items = Array.isArray(rep.items) ? rep.items : [];
+  const badgeFor = (st) => {
+    if (st === 'CONFIRMED') return '<span class="micro-badge ok">已确认</span>';
+    if (st === 'CATALOG_FAILED') return '<span class="micro-badge muted" style="color:var(--danger)">目录失败</span>';
+    if (st === 'CHAPTER_FAILED') return '<span class="micro-badge muted" style="color:var(--danger)">加载失败</span>';
+    if (st === 'LOCKED') return '<span class="micro-badge muted" style="color:var(--warn)">闯关未解锁</span>';
+    return `<span class="micro-badge muted">${esc(st || '')}</span>`;
+  };
+  const rows = items.length
+    ? items.map(it => `<div class="review-card" style="margin-bottom:8px">
+        <div class="q-meta">${badgeFor(it.status)}<span class="q-loc">${esc(it.courseTitle || it.courseKey || '课程')}</span></div>
+        ${it.chapterTitle ? `<div style="font-size:13px;font-weight:700;color:var(--navy);margin-top:3px">${esc(it.chapterTitle)}</div>` : ''}
+        ${it.reason ? `<div style="font-size:12px;color:var(--danger);margin-top:3px">${esc(it.reason)}</div>` : ''}
+      </div>`).join('')
+    : '<div class="meta-row">本轮未记录到具体课程或章节执行条目。</div>';
+  openSheet('本轮学习结果清单', `
+    <div class="meta-row" style="margin-top:0">${esc(rep.summaryMessage || '')}</div>
+    ${rows}
+    ${rep.hasIssues ? '<button type="button" class="btn btn-primary" style="margin-top:8px" onclick="closeSheet();callNative(\'retryFailedCourses\')">一键将失败课程加入重试计划</button>' : ''}
+  `, 'runReport');
 }
 
 function toggleHideFinished() {
@@ -2709,28 +2931,21 @@ function toggleHideFinished() {
 }
 
 function openCoursePolicySheet(courseKey, title) {
-  const ov = (state.courseOverrides && state.courseOverrides[courseKey]) || { speed: 0, autoSubmit: -1 };
+  const ov = (state.courseOverrides && state.courseOverrides[courseKey]) || { speed: 0 };
   let curSp = Number(ov.speed) || 0;
-  let curSub = ov.autoSubmit != null ? Number(ov.autoSubmit) : -1;
-  window.__sheetCourseState = { courseKey, speed: curSp, autoSubmit: curSub };
+  window.__sheetCourseState = { courseKey, speed: curSp };
   const renderSheet = () => {
     const st = window.__sheetCourseState;
-    openSheet(`课程策略 · ${title}`, `
-      <div class="meta-row" style="margin-top:0">单独覆盖该门课程的播放倍速与自动提交策略，不影响其他课程。</div>
+    openSheet(`课程倍速 · ${title}`, `
+      <div class="meta-row" style="margin-top:0">单独覆盖该门课程的视频播放倍速；自动提交统一由「设置 → 刷课与答题策略 → 自动提交」控制。</div>
       <div class="field-lbl" style="margin-top:0">播放倍速覆盖</div>
-      <div class="seg-row tabular" style="margin-bottom:12px">
+      <div class="seg-row tabular" style="margin-bottom:14px">
         ${[[0,'跟随全局'],[100,'1.0x'],[150,'1.5x'],[200,'2.0x']].map(([v,lbl]) =>
           `<button type="button" class="seg-btn ${st.speed===v?'active':''}" onclick="window.__sheetCourseState.speed=${v};window.__rerenderCourseSheet()">${lbl}</button>`
         ).join('')}
       </div>
-      <div class="field-lbl">客观题自动提交覆写</div>
-      <div class="seg-row" style="margin-bottom:14px">
-        ${[[-1,'跟随全局'],[1,'允许自动交'],[0,'仅填不交']].map(([v,lbl]) =>
-          `<button type="button" class="seg-btn ${st.autoSubmit===v?'active':''}" onclick="window.__sheetCourseState.autoSubmit=${v};window.__rerenderCourseSheet()">${lbl}</button>`
-        ).join('')}
-      </div>
-      <button type="button" class="btn btn-primary" onclick="commitCourseOverride()">保存课程策略</button>
-    `);
+      <button type="button" class="btn btn-primary" onclick="commitCourseOverride()">保存课程倍速</button>
+    `, 'coursePolicy');
   };
   window.__rerenderCourseSheet = renderSheet;
   renderSheet();
@@ -2739,27 +2954,93 @@ function commitCourseOverride() {
   const st = window.__sheetCourseState;
   if (!st) return;
   if (!state.courseOverrides || typeof state.courseOverrides !== 'object') state.courseOverrides = {};
-  state.courseOverrides[st.courseKey] = { speed: st.speed, autoSubmit: st.autoSubmit };
-  callNative('saveCourseOverride', JSON.stringify(st));
+  if (st.speed >= 100 && st.speed <= 200) {
+    state.courseOverrides[st.courseKey] = { speed: st.speed };
+  } else {
+    delete state.courseOverrides[st.courseKey];
+  }
+  callNative('saveCourseOverride', JSON.stringify({ courseKey: st.courseKey, speed: st.speed }));
   closeSheet();
   renderCourses();
 }
 
 function openReviewCommitSheet(it) {
   window.__sheetReviewId = it.id || '';
-  openSheet('修订答案并入库', `
+  openSheet('修订客观题答案并入库', `
     <div class="meta-row" style="margin-top:0">${esc(it.stem || '')}</div>
     <label class="field-lbl" for="inSheetReviewAns">确认后的正确答案（多空/多选用换行分隔）</label>
     <textarea class="input" id="inSheetReviewAns" style="height:88px;padding:10px 12px;resize:none">${esc(it.aiAnswer || '')}</textarea>
-    <button type="button" class="btn btn-primary" style="margin-top:12px" onclick="commitReviewSheet()">存入本地题库并移出待复核</button>
-  `);
+    <div id="reviewSheetErr" style="display:none;font-size:12px;color:var(--danger);margin-top:8px"></div>
+    <button type="button" class="btn btn-primary" id="btnReviewCommitSubmit" style="margin-top:12px" onclick="commitReviewSheet()">保存修订到题库并移出待复核</button>
+  `, 'reviewCommit');
 }
 function commitReviewSheet() {
   const ans = (document.getElementById('inSheetReviewAns') || {}).value || '';
-  if (!ans.trim()) { showUiToast('请填写正确答案'); return; }
-  callNative('commitReviewToCache', JSON.stringify({ id: window.__sheetReviewId || '', answer: ans.trim() }));
-  closeSheet();
+  const errEl = document.getElementById('reviewSheetErr');
+  if (!ans.trim()) {
+    if (errEl) { errEl.style.display = 'block'; errEl.textContent = '请填写确认后的正确答案'; }
+    return;
+  }
+  if (errEl) errEl.style.display = 'none';
+  const btn = document.getElementById('btnReviewCommitSubmit');
+  if (btn) btn.disabled = true;
+  if (window.WhaleUi && window.__uiToken) {
+    callNative('commitReviewToCache', JSON.stringify({ id: window.__sheetReviewId || '', answer: ans.trim() }));
+  } else {
+    window.__whaleReviewCommitResult({ ok: true, kind: 'cache', message: '已保存修订到题库' });
+  }
 }
+
+function openReviewNoteSheet(it) {
+  window.__sheetReviewId = it.id || '';
+  openSheet('主观题个人笔记', `
+    <div class="meta-row" style="margin-top:0">主观题不写入客观题库，可保存为个人笔记（重启可找回原文），或仅标记为已处理。</div>
+    <div class="meta-row" style="margin-top:0;color:var(--navy);font-weight:600">${esc(it.stem || '')}</div>
+    <label class="field-lbl" for="inSheetReviewNote">个人修订笔记</label>
+    <textarea class="input" id="inSheetReviewNote" style="height:96px;padding:10px 12px;resize:none">${esc(it.userNote || it.aiAnswer || '')}</textarea>
+    <div id="reviewSheetErr" style="display:none;font-size:12px;color:var(--danger);margin-top:8px"></div>
+    <div class="grid-2" style="margin-top:12px">
+      <button type="button" class="btn btn-primary" id="btnReviewNoteSubmit" onclick="commitReviewNoteSheet()">保存个人笔记</button>
+      <button type="button" class="btn btn-outline" onclick="resolveReviewFromSheet()">仅标记已处理</button>
+    </div>
+  `, 'reviewNote');
+}
+function commitReviewNoteSheet() {
+  const note = (document.getElementById('inSheetReviewNote') || {}).value || '';
+  const errEl = document.getElementById('reviewSheetErr');
+  if (!note.trim()) {
+    if (errEl) { errEl.style.display = 'block'; errEl.textContent = '请填写个人笔记内容'; }
+    return;
+  }
+  if (errEl) errEl.style.display = 'none';
+  const btn = document.getElementById('btnReviewNoteSubmit');
+  if (btn) btn.disabled = true;
+  if (window.WhaleUi && window.__uiToken) {
+    callNative('saveReviewNote', JSON.stringify({ id: window.__sheetReviewId || '', note: note.trim() }));
+  } else {
+    window.__whaleReviewCommitResult({ ok: true, kind: 'note', message: '个人笔记已保存' });
+  }
+}
+function resolveReviewFromSheet() {
+  const rid = window.__sheetReviewId || '';
+  closeSheet();
+  if (rid) callNative('resolveReview', rid);
+}
+window.__whaleReviewCommitResult = function(res) {
+  const btnCache = document.getElementById('btnReviewCommitSubmit');
+  const btnNote = document.getElementById('btnReviewNoteSubmit');
+  if (btnCache) btnCache.disabled = false;
+  if (btnNote) btnNote.disabled = false;
+  if (res && res.ok) {
+    closeSheet();
+    return;
+  }
+  const errEl = document.getElementById('reviewSheetErr');
+  if (errEl) {
+    errEl.style.display = 'block';
+    errEl.textContent = (res && res.message) || '保存失败，请检查输入后重试';
+  }
+};
 
 function openCacheEditSheet(fp, stem, ans) {
   window.__sheetCacheFp = fp;
@@ -2817,16 +3098,33 @@ function toggleGuardQuiet() {
   callNative('setGuard', JSON.stringify({ quietEnabled: state.guardQuietEnabled }));
 }
 
-function openDdlSheet() {
+function renderDdlSheetBody() {
+  const b = document.getElementById('sheetBody');
+  if (!b) return;
   const items = Array.isArray(state.ddlItems) ? state.ddlItems : [];
+  const st = String(state.ddlStatus || 'idle');
+  const syncMeta = `最多预览 8 条 · 上次同步：${fmtClockTs(state.ddlLastSyncAt)}${state.ddlHasMore ? '（实际超过 8 条，请以学习通为准）' : ''}`;
+  const errBar = st === 'error'
+    ? `<div style="font-size:12px;color:var(--danger);font-weight:600;margin-bottom:8px">同步失败：${esc(state.ddlError || '请检查网络或重新登录')}${items.length ? '（下方保留上次列表）' : ''}</div>`
+    : (st === 'loading' ? '<div style="font-size:12px;color:var(--accent);font-weight:600;margin-bottom:8px">正在同步最新未交作业…</div>' : '');
   const listHtml = items.length
-    ? items.map(it => `<div class="review-card" style="margin-bottom:8px"><div style="font-size:13.5px;font-weight:700;color:var(--navy)">${esc(it.title || '未命名作业')}</div><div style="font-size:12px;color:var(--warn);margin-top:3px">${esc(it.status || '未提交')}</div></div>`).join('')
-    : '<div class="meta-row">暂未检测到临近截止的未交作业。</div>';
-  openSheet('作业 / 测验只读提醒', `
+    ? items.map(it => `<div class="review-card" style="margin-bottom:8px">
+        <div style="font-size:13.5px;font-weight:700;color:var(--navy)">${esc(it.title || '未命名作业')}</div>
+        <div style="font-size:12px;color:var(--warn);margin-top:3px">${esc(it.status || '未提交')} · ${it.deadline ? '截止 ' + esc(it.deadline) : '截止时间未知'}</div>
+      </div>`).join('')
+    : `<div class="meta-row">${st === 'ok' ? '当前暂无未交作业。' : (st === 'loading' ? '正在拉取未交作业…' : '暂无作业数据，可点击下方按钮同步。')}</div>`;
+  b.innerHTML = `
+    <div class="meta-row" style="margin-top:0">${esc(syncMeta)}</div>
+    ${errBar}
     ${listHtml}
-    <div class="meta-row" style="margin-top:6px">安全声明：仅提供只读截止提醒，不触碰高风险考场自动交卷。</div>
-    <button type="button" class="btn btn-soft" onclick="callNative('refreshDdl');showUiToast('正在同步未交作业…')">重新拉取作业列表</button>
-  `);
+    <div class="meta-row" style="margin-top:6px">安全声明：仅提供只读作业预览，不触碰独立作业/考场自动交卷。</div>
+    <button type="button" class="btn btn-soft" onclick="callNative('refreshDdl');showUiToast('正在同步未交作业…')">重新拉取作业预览</button>
+  `;
+}
+
+function openDdlSheet() {
+  openSheet('未交作业预览（最多 8 条）', '', 'ddl');
+  renderDdlSheetBody();
 }
 
 function switchAiTab(slot) {
@@ -2956,6 +3254,24 @@ function toggleDark() {
   callNative('setDark', userDarkOverride ? 'dark' : 'light');
 }
 function onStartStop() {
+  if (!state.running) {
+    if (!state.loggedIn) {
+      callNative('openLogin');
+      return;
+    }
+    const courseListLen = Array.isArray(state.courses) ? state.courses.length : 0;
+    const planCount = (state.planSummary && Number(state.planSummary.selectedCourseCount)) || 0;
+    if (courseListLen === 0) {
+      callNative('fetchCourses');
+      return;
+    }
+    if (planCount === 0) {
+      showUiToast('请先在下方勾选至少一门课程或章节');
+      const cl = document.getElementById('courseList');
+      if (cl && cl.scrollIntoView) cl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+  }
   if (window.WhaleUi && window.__uiToken) {
     callNative('toggleStudy');
   } else {

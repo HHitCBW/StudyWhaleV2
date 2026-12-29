@@ -109,12 +109,28 @@ final class StudyPlanManager {
         currentIndex = 0;
     }
 
-    /** 重置计划游标并清空所有课程的已完成章节断点（用于整套计划跑完后的复位）。 */
+    /** 重置计划游标并清空所有课程的已完成章节断点（用于整套计划跑完或用户选择从头开始时的复位）。 */
     void resetAllProgress() {
         currentIndex = 0;
         for (CourseSelection sel : items) {
             sel.completedChapterIds.clear();
         }
+    }
+
+    /** 是否已存在未跑完的续学进度（游标已离开首门课，或存在已完成的章节断点）。 */
+    boolean hasStartedProgress() {
+        if (items.isEmpty()) {
+            return false;
+        }
+        if (currentIndex > 0 && currentIndex < items.size()) {
+            return true;
+        }
+        for (CourseSelection sel : items) {
+            if (sel != null && !sel.completedChapterIds.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 记录某课程下已完成的章节 ID（用于 CUSTOM 模式异常重启后的断点去重）。 */
@@ -211,6 +227,16 @@ final class StudyPlanManager {
     }
 
     boolean moveOrder(String courseKey, int delta) {
+        return moveOrder(courseKey, delta, true);
+    }
+
+    /**
+     * 调整课程在计划队列中的顺序。
+     *
+     * @param trackActiveCursor true=运行中/续学态，游标跟随原当前课程移动；
+     *                          false=编辑尚未开始的新计划，游标固定保持在队首 0，避免调序后漏掉前置课程。
+     */
+    boolean moveOrder(String courseKey, int delta, boolean trackActiveCursor) {
         if (delta == 0 || isBlank(courseKey)) {
             return false;
         }
@@ -222,11 +248,13 @@ final class StudyPlanManager {
         if (target < 0 || target >= items.size()) {
             return false;
         }
-        CourseSelection active = current();
+        CourseSelection active = trackActiveCursor ? current() : null;
         String activeKey = active != null ? active.courseKey : null;
         CourseSelection moved = items.remove(idx);
         items.add(target, moved);
-        if (activeKey != null) {
+        if (!trackActiveCursor) {
+            currentIndex = 0;
+        } else if (activeKey != null) {
             int newActiveIdx = indexOf(activeKey);
             if (newActiveIdx >= 0) {
                 currentIndex = newActiveIdx;
@@ -284,6 +312,33 @@ final class StudyPlanManager {
             return collectPendingIds(cachedChapters).size();
         }
         return sel.selectedChapterIds.size();
+    }
+
+    /** 统计该课程目录中当前待学（未完成且未锁定）的章节数；目录未加载时返回 -1。 */
+    static int pendingChapterCount(List<ChaoxingModels.Chapter> cachedChapters) {
+        if (cachedChapters == null) {
+            return -1;
+        }
+        return collectPendingIds(cachedChapters).size();
+    }
+
+    /**
+     * “隐藏结课”筛选判定：仅隐藏目录有效且非空、未被选中、无未解锁章节且全部章节均确认完成的课程。
+     * 未加载、空目录、仍有未完成或未解锁章节的课程一律保留显示。
+     */
+    static boolean isCourseFinishedForFilter(boolean selected, List<ChaoxingModels.Chapter> cachedChapters) {
+        if (selected || cachedChapters == null || cachedChapters.isEmpty()) {
+            return false;
+        }
+        int validCount = 0;
+        for (ChaoxingModels.Chapter ch : cachedChapters) {
+            if (ch == null) continue;
+            validCount++;
+            if (!ch.finished || ch.unlock) {
+                return false;
+            }
+        }
+        return validCount > 0;
     }
 
     static UnlockOutcome evaluateUnlockRefresh(List<ChaoxingModels.Chapter> refreshedChapters, String justFinishedChapterId) {

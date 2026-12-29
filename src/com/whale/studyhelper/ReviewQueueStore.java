@@ -25,8 +25,21 @@ final class ReviewQueueStore {
     private static final int MAX_TITLE_LEN = 200;
     private static final int MAX_TYPE_LEN = 32;
     private static final int MAX_ANSWER_LEN = 1000;
+    private static final int MAX_NOTE_LEN = 2000;
     private static final int MAX_REASON_LEN = 200;
     private static final int MAX_DISK_BYTES = 16 * 1024 * 1024;
+
+    static final class QueryResult {
+        final int totalAll;
+        final int totalMatched;
+        final List<ReviewItem> items;
+
+        QueryResult(int totalAll, int totalMatched, List<ReviewItem> items) {
+            this.totalAll = totalAll;
+            this.totalMatched = totalMatched;
+            this.items = items;
+        }
+    }
 
     static final class ReviewItem {
         String id = "";
@@ -37,6 +50,7 @@ final class ReviewQueueStore {
         String stem = "";
         List<String> options = new ArrayList<String>();
         String aiAnswer = "";
+        String userNote = "";
         double confidence = 0.0;
         String reason = "";
         long createdAt = 0L;
@@ -51,6 +65,7 @@ final class ReviewQueueStore {
             m.put("stem", QuizCacheStore.nonNull(stem));
             m.put("options", options == null ? Collections.<String>emptyList() : new ArrayList<String>(options));
             m.put("aiAnswer", QuizCacheStore.nonNull(aiAnswer));
+            m.put("userNote", QuizCacheStore.nonNull(userNote));
             m.put("confidence", Double.valueOf(QuizCacheStore.clampConfidence(confidence)));
             m.put("reason", QuizCacheStore.nonNull(reason));
             m.put("createdAt", Long.valueOf(createdAt));
@@ -114,9 +129,12 @@ final class ReviewQueueStore {
 
         if (existingIdx >= 0) {
             ReviewItem old = items.remove(existingIdx);
-            // 按 fp 去重更新时优先保留原有 id，避免前端已绑定的卡片 id 失效
+            // 按 fp 去重更新时优先保留原有 id 与用户已写的个人笔记，避免前端已绑定的卡片 id 或笔记丢失
             if (clean.id.isEmpty() || (!clean.fp.isEmpty() && clean.fp.equals(old.fp))) {
                 clean.id = old.id;
+            }
+            if (clean.userNote.isEmpty() && !old.userNote.isEmpty()) {
+                clean.userNote = old.userNote;
             }
             items.add(clean);
         } else {
@@ -161,6 +179,64 @@ final class ReviewQueueStore {
         int idx = indexById(key);
         if (idx < 0) return null;
         return copyOf(items.get(idx));
+    }
+
+    /** 保存个人修订笔记（不写入客观题库，也不从待复核队列移除，重启后可找回原文）。 */
+    synchronized boolean updateNote(String id, String note) {
+        if (id == null) return false;
+        String key = id.trim();
+        if (key.isEmpty()) return false;
+        int idx = indexById(key);
+        if (idx < 0) return false;
+        String cleanNote = QuizCacheStore.trimAndTruncate(note, MAX_NOTE_LEN);
+        if (cleanNote.isEmpty()) return false;
+        items.get(idx).userNote = cleanNote;
+        version++;
+        persist();
+        return true;
+    }
+
+    /**
+     * 在完整队列（最多 300 条，新到旧排序）中按关键词和题型筛选并分页返回，
+     * 解决旧版固定只下发前 120 条导致早期条目无法直接查找的问题。
+     */
+    synchronized QueryResult query(String keyword, String typeFilter, int limit) {
+        List<ReviewItem> ordered = listAll();
+        int totalAll = ordered.size();
+        String q = keyword == null ? "" : keyword.trim().toLowerCase(java.util.Locale.ROOT);
+        String tf = typeFilter == null ? "all" : typeFilter.trim().toLowerCase(java.util.Locale.ROOT);
+        int cap = limit <= 0 ? totalAll : Math.min(limit, MAX_ITEMS);
+
+        List<ReviewItem> matched = new ArrayList<ReviewItem>();
+        int totalMatched = 0;
+        for (ReviewItem it : ordered) {
+            if (it == null) continue;
+            if (!matchesTypeFilter(it, tf)) continue;
+            if (!q.isEmpty() && !matchesKeyword(it, q)) continue;
+            totalMatched++;
+            if (matched.size() < cap) {
+                matched.add(it);
+            }
+        }
+        return new QueryResult(totalAll, totalMatched, matched);
+    }
+
+    private static boolean matchesTypeFilter(ReviewItem it, String tf) {
+        if (tf.isEmpty() || "all".equals(tf)) return true;
+        String sem = QuizCacheStore.mapQuestionType(it.type);
+        boolean cacheable = QuizCacheStore.isCacheableType(sem);
+        if ("objective".equals(tf)) return cacheable;
+        if ("subjective".equals(tf)) return !cacheable;
+        return sem.equals(tf) || it.type.toLowerCase(java.util.Locale.ROOT).equals(tf);
+    }
+
+    private static boolean matchesKeyword(ReviewItem it, String q) {
+        if (it.stem != null && it.stem.toLowerCase(java.util.Locale.ROOT).contains(q)) return true;
+        if (it.courseTitle != null && it.courseTitle.toLowerCase(java.util.Locale.ROOT).contains(q)) return true;
+        if (it.chapterTitle != null && it.chapterTitle.toLowerCase(java.util.Locale.ROOT).contains(q)) return true;
+        if (it.aiAnswer != null && it.aiAnswer.toLowerCase(java.util.Locale.ROOT).contains(q)) return true;
+        if (it.userNote != null && it.userNote.toLowerCase(java.util.Locale.ROOT).contains(q)) return true;
+        return it.reason != null && it.reason.toLowerCase(java.util.Locale.ROOT).contains(q);
     }
 
     synchronized boolean resolve(String id) {
@@ -309,6 +385,7 @@ final class ReviewQueueStore {
         }
         it.options = opts;
         it.aiAnswer = MiniJson.asString(m, "aiAnswer", "");
+        it.userNote = MiniJson.asString(m, "userNote", "");
         it.confidence = MiniJson.asDouble(m, "confidence", 0.0);
         it.reason = MiniJson.asString(m, "reason", "");
         it.createdAt = MiniJson.asLong(m, "createdAt", 0L);
@@ -345,6 +422,7 @@ final class ReviewQueueStore {
         out.stem = stem;
         out.options = cleanOpts;
         out.aiAnswer = QuizCacheStore.trimAndTruncate(raw.aiAnswer, MAX_ANSWER_LEN);
+        out.userNote = QuizCacheStore.trimAndTruncate(raw.userNote, MAX_NOTE_LEN);
         out.confidence = QuizCacheStore.clampConfidence(raw.confidence);
         out.reason = QuizCacheStore.trimAndTruncate(raw.reason, MAX_REASON_LEN);
         out.createdAt = raw.createdAt > 0L ? raw.createdAt : now;
@@ -361,6 +439,7 @@ final class ReviewQueueStore {
         dst.stem = src.stem;
         dst.options = new ArrayList<String>(src.options);
         dst.aiAnswer = src.aiAnswer;
+        dst.userNote = src.userNote;
         dst.confidence = src.confidence;
         dst.reason = src.reason;
         dst.createdAt = src.createdAt;

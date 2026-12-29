@@ -784,6 +784,86 @@ final class ChaoxingModels {
         return -1;
     }
 
+    /** 作业列表只读预览项（含可选截止时间）。 */
+    static final class DdlItem {
+        String title = "";
+        String status = "未提交";
+        String deadline = "";
+        long sortEpoch = Long.MAX_VALUE;
+    }
+
+    static final class DdlParseResult {
+        final List<DdlItem> items = new ArrayList<DdlItem>();
+        boolean hasMore = false;
+        int totalDetected = 0;
+    }
+
+    private static final Pattern DDL_TITLE_RE = Pattern.compile(
+            "class=\"[^\"]*overHidden2[^\"]*\"[^>]*>\\s*([^<]{2,80})\\s*<");
+    private static final Pattern DDL_ISO_DATE_RE = Pattern.compile(
+            "(20\\d{2})[-/.年](\\d{1,2})[-/.月](\\d{1,2})日?(?:\\s+(\\d{1,2}):(\\d{2}))?");
+
+    /**
+     * 解析学习通未交作业列表 HTML：
+     * - 仅在附近片段中提取到明确日期（YYYY-MM-DD [HH:mm]）时才填入 deadline 并按截止时间升序排列；
+     * - 其余项 deadline 留空（前端显示“截止时间未知”）；
+     * - 超过 maxItems 条时设置 hasMore=true，不把预览条数误当总数。
+     */
+    static DdlParseResult parseDdlItems(String html, int maxItems) {
+        DdlParseResult res = new DdlParseResult();
+        if (isBlank(html)) return res;
+        int cap = maxItems <= 0 ? 8 : maxItems;
+        List<DdlItem> all = new ArrayList<DdlItem>();
+        Matcher m = DDL_TITLE_RE.matcher(html);
+        while (m.find()) {
+            String title = stripTagsAndCollapse(m.group(1));
+            if (title.isEmpty()) continue;
+            DdlItem it = new DdlItem();
+            it.title = title;
+            it.status = "未提交";
+            int winStart = m.end();
+            int winEnd = Math.min(html.length(), m.end() + 500);
+            int nextLi = indexOfIgnoreCase(html, "</li>", winStart);
+            if (nextLi >= winStart && nextLi < winEnd) {
+                winEnd = nextLi;
+            }
+            int nextItem = indexOfIgnoreCase(html, "overHidden2", winStart);
+            if (nextItem >= winStart && nextItem < winEnd) {
+                winEnd = nextItem;
+            }
+            String window = html.substring(winStart, winEnd);
+            Matcher dm = DDL_ISO_DATE_RE.matcher(window);
+            if (dm.find()) {
+                try {
+                    int yr = Integer.parseInt(dm.group(1));
+                    int mo = Integer.parseInt(dm.group(2));
+                    int dy = Integer.parseInt(dm.group(3));
+                    int hh = dm.group(4) != null ? Integer.parseInt(dm.group(4)) : 23;
+                    int mm = dm.group(5) != null ? Integer.parseInt(dm.group(5)) : 59;
+                    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+                        it.deadline = String.format(Locale.US, "%04d-%02d-%02d %02d:%02d", yr, mo, dy, hh, mm);
+                        it.sortEpoch = (((long) yr * 10000L + mo * 100L + dy) * 10000L) + hh * 100L + mm;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            all.add(it);
+        }
+        res.totalDetected = all.size();
+        java.util.Collections.sort(all, new java.util.Comparator<DdlItem>() {
+            @Override
+            public int compare(DdlItem a, DdlItem b) {
+                return Long.compare(a.sortEpoch, b.sortEpoch);
+            }
+        });
+        if (all.size() > cap) {
+            res.hasMore = true;
+            res.items.addAll(all.subList(0, cap));
+        } else {
+            res.items.addAll(all);
+        }
+        return res;
+    }
+
     private static String readLimitedUtf8(InputStream is, int limit) throws Exception {
         ByteArrayOutputStream bos = new ByteArrayOutputStream(16384);
         byte[] buf = new byte[8192];

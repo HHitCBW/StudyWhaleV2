@@ -2385,11 +2385,11 @@
     if (unverifiedCount > 0 || answeredCount < totalCount) {
       return finish(rejectSubmit('incomplete_answer', `题目未全部作答并验证通过（${answeredCount}/${totalCount}），禁止自动提交`, accuracy));
     }
-    // 置信度门槛检查（分母恒为 totalCount）
+    // 置信度门槛检查（分母恒为 totalCount；仅为 AI 自评平均置信度，不代表真实得分）
     if (accuracy + 1e-9 < config.minAccuracy) {
       return finish(rejectSubmit(
         'low_confidence',
-        `预估正确率 ${Math.round(accuracy * 100)}% 低于门槛 ${Math.round(config.minAccuracy * 100)}%，暂存不提交`,
+        `平均置信度 ${Math.round(accuracy * 100)}% 低于门槛 ${Math.round(config.minAccuracy * 100)}%（不代表真实得分），暂存不提交`,
         accuracy
       ));
     }

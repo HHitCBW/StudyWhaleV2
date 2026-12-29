@@ -19,7 +19,7 @@ import java.util.Set;
  */
 final class ModernUiBridge {
     private static final int MAX_CACHE_PREVIEW = 50;
-    private static final int MAX_REVIEW_PREVIEW = 120;
+    static final int DEFAULT_REVIEW_PAGE_SIZE = 30;
 
     private ModernUiBridge() {}
 
@@ -54,6 +54,9 @@ final class ModernUiBridge {
         void onClearCourseChapters(String courseKey);
         void onMoveCourseOrder(String courseKey, int delta);
         void onToggleSequentialUnlock(String courseKey, boolean enabled);
+        void onRestartPlanFromTop();
+        void onRetryFailedCourses();
+        void onDismissRunReport();
 
         // AI 探测与更新检查
         void onTestAi(String slot, String base, String model, String key);
@@ -63,7 +66,11 @@ final class ModernUiBridge {
         void onOpenExternalUrl(String url);
 
         // 题库缓存、待复核队列与安全告警
-        List<ReviewQueueStore.ReviewItem> getReviewItems();
+        ReviewQueueStore.QueryResult getReviewQueryResult();
+        String getReviewQuery();
+        String getReviewTypeFilter();
+        int getReviewLimit();
+        void onSetReviewFilter(String query, String typeFilter, int limit);
         List<QuizCacheStore.Entry> getQuizCacheEntries(String query);
         int getQuizCacheCount();
         int getQuizCacheTotalHits();
@@ -75,6 +82,7 @@ final class ModernUiBridge {
         void onClearQuizCache();
         void onEditQuizCache(String fp, String answerText);
         void onCommitReviewToCache(String reviewId, String answerText);
+        void onSaveReviewNote(String reviewId, String noteText);
         void onResolveReview(String id);
         void onClearReview();
         void onDismissCaptchaAlert();
@@ -124,6 +132,12 @@ final class ModernUiBridge {
                 JSONObject j = new JSONObject(arg);
                 host.onToggleSequentialUnlock(j.optString("courseKey", ""), j.optBoolean("enabled", false));
             } catch (Throwable ignored) {}
+        } else if ("restartPlanFromTop".equals(action)) {
+            host.onRestartPlanFromTop();
+        } else if ("retryFailedCourses".equals(action)) {
+            host.onRetryFailedCourses();
+        } else if ("dismissRunReport".equals(action)) {
+            host.onDismissRunReport();
         } else if ("setTheme".equals(action) && arg != null && !arg.isEmpty()) {
             Prefs.saveThemeId(ctx, arg);
             host.onThemeChanged();
@@ -172,10 +186,9 @@ final class ModernUiBridge {
                 JSONObject j = new JSONObject(arg);
                 String ck = j.optString("courseKey", "");
                 int sp = j.optInt("speed", 0);
-                int sub = j.optInt("autoSubmit", -1);
-                Prefs.saveCourseOverride(ctx, ck, sp, sub);
+                Prefs.saveCourseOverride(ctx, ck, sp, -1);
                 StudyWebService.applyLive(ctx);
-                host.onToast("课程专属策略已保存");
+                host.onToast("课程专属倍速已保存");
             } catch (Throwable ignored) {}
         } else if ("saveVisionApi".equals(action)) {
             try {
@@ -330,6 +343,20 @@ final class ModernUiBridge {
                 JSONObject j = new JSONObject(arg);
                 host.onCommitReviewToCache(j.optString("id", ""), j.optString("answer", ""));
             } catch (Throwable ignored) {}
+        } else if ("saveReviewNote".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                host.onSaveReviewNote(j.optString("id", ""), j.optString("note", ""));
+            } catch (Throwable ignored) {}
+        } else if ("setReviewFilter".equals(action)) {
+            try {
+                JSONObject j = new JSONObject(arg);
+                host.onSetReviewFilter(
+                        j.optString("query", ""),
+                        j.optString("typeFilter", "all"),
+                        j.optInt("limit", DEFAULT_REVIEW_PAGE_SIZE)
+                );
+            } catch (Throwable ignored) {}
         } else if ("importDomRules".equals(action)) {
             host.onImportDomRules();
         } else if ("resetDomRules".equals(action)) {
@@ -386,20 +413,29 @@ final class ModernUiBridge {
                 StudyPlanManager.CourseSelection curPlan = plan.current();
                 if (curPlan == null && !planItems.isEmpty()) curPlan = planItems.get(0);
                 if (plan.size() > 1) {
-                    courseTxt = "已勾选 " + plan.size() + " 门课程 · 队列首课：" + (curPlan != null ? curPlan.title : "");
+                    StringBuilder seq = new StringBuilder();
+                    int previewN = Math.min(planItems.size(), 3);
+                    for (int pi = 0; pi < previewN; pi++) {
+                        if (pi > 0) seq.append(" → ");
+                        seq.append(nonNull(planItems.get(pi).title));
+                    }
+                    if (planItems.size() > previewN) seq.append(" …");
+                    if (plan.hasStartedProgress() && curPlan != null) {
+                        courseTxt = "待续学 " + plan.size() + " 门 · 下一步：" + nonNull(curPlan.title);
+                    } else {
+                        courseTxt = "本次 " + plan.size() + " 门：" + seq.toString();
+                    }
                 } else {
                     courseTxt = (curPlan != null ? curPlan.title : "")
                             + (summary.isEmpty() ? " · 已加入学习计划" : " · " + summary);
                 }
-            } else if (sel != null) {
-                courseTxt = sel.title + (summary.isEmpty() ? "" : " · " + summary);
             } else {
                 courseTxt = host.isLoggedIn() ? "已登录 · 请在下方勾选课程或展开章节" : "尚未登录 · 请点击「扫码登录」";
             }
             o.put("course", courseTxt);
             o.put("chapterHint", nonNull(host.getChapterHint()));
             o.put("courseTitle", !nonNull(StudyState.courseTitle).isEmpty()
-                    ? StudyState.courseTitle : (sel != null ? sel.title : ""));
+                    ? StudyState.courseTitle : "");
             o.put("chapterTitle", nonNull(StudyState.chapterTitle));
 
             // v3 实时队列、护栏与安全验证状态
@@ -422,13 +458,35 @@ final class ModernUiBridge {
             } catch (Throwable ignored) {
                 o.put("ddlItems", new JSONArray());
             }
+            o.put("ddlStatus", nonNull(StudyState.ddlStatus));
+            o.put("ddlError", nonNull(StudyState.ddlError));
+            o.put("ddlLastSyncAt", StudyState.ddlLastSyncAt);
+            o.put("ddlHasMore", StudyState.ddlHasMore);
+
+            // 上次学习计划运行结果清单（持久化可追溯）
+            PlanRunReport lastReport = Prefs.lastRunReport(ctx);
+            if (lastReport != null && !lastReport.isEmpty()) {
+                try {
+                    o.put("lastRunReport", new JSONObject(lastReport.toJson()));
+                } catch (Throwable ignored) {
+                    o.put("lastRunReport", JSONObject.NULL);
+                }
+            } else {
+                o.put("lastRunReport", JSONObject.NULL);
+            }
 
             // 学习计划摘要
             JSONObject planSummary = new JSONObject();
             planSummary.put("selectedCourseCount", plan.size());
             planSummary.put("currentIndex", plan.currentIndex());
+            planSummary.put("hasResumeProgress", plan.hasStartedProgress());
             StudyPlanManager.CourseSelection curSel = plan.current();
             planSummary.put("currentCourseTitle", curSel != null ? nonNull(curSel.title) : "");
+            JSONArray orderTitles = new JSONArray();
+            for (StudyPlanManager.CourseSelection item : planItems) {
+                if (item != null) orderTitles.put(nonNull(item.title));
+            }
+            planSummary.put("orderTitles", orderTitles);
             o.put("planSummary", planSummary);
 
             // 两级课程与章节树
@@ -471,6 +529,8 @@ final class ModernUiBridge {
                 co.put("selectionMode", ps != null ? nonNull(ps.selectionMode) : "");
                 co.put("checkState", plan.checkStateFor(key, cached));
                 co.put("selectedCount", plan.selectedChapterCountFor(key, cached));
+                co.put("pendingCount", StudyPlanManager.pendingChapterCount(cached));
+                co.put("isFinishedCourse", StudyPlanManager.isCourseFinishedForFilter(ps != null, cached));
                 co.put("orderIndex", orderIdx);
                 co.put("sequentialUnlock", plan.isSequentialUnlock(key));
                 co.put("hasLockedChapters", hasLocked);
@@ -599,21 +659,30 @@ final class ModernUiBridge {
             o.put("quizCacheEnabled", Prefs.quizCacheEnabled(ctx));
             o.put("quizCacheTotalHits", host.getQuizCacheTotalHits());
 
-            // 待复核队列（精简序列化）
-            List<ReviewQueueStore.ReviewItem> reviewItems = host.getReviewItems();
-            if (reviewItems == null) reviewItems = Collections.emptyList();
-            o.put("reviewCount", reviewItems.size());
+            // 待复核队列（支持全量检索、题型筛选与分页加载更多）
+            ReviewQueueStore.QueryResult qr = host.getReviewQueryResult();
+            int totalAll = qr != null ? qr.totalAll : 0;
+            int totalMatched = qr != null ? qr.totalMatched : 0;
+            List<ReviewQueueStore.ReviewItem> reviewItems = (qr != null && qr.items != null)
+                    ? qr.items : Collections.<ReviewQueueStore.ReviewItem>emptyList();
+            o.put("reviewCount", totalAll);
+            o.put("reviewMatchedCount", totalMatched);
+            o.put("reviewQuery", nonNull(host.getReviewQuery()));
+            o.put("reviewTypeFilter", nonNull(host.getReviewTypeFilter()));
+            o.put("reviewLimit", host.getReviewLimit());
             JSONArray rvArr = new JSONArray();
-            int rvLimit = Math.min(reviewItems.size(), MAX_REVIEW_PREVIEW);
-            for (int i = 0; i < rvLimit; i++) {
+            for (int i = 0; i < reviewItems.size(); i++) {
                 ReviewQueueStore.ReviewItem it = reviewItems.get(i);
                 if (it == null) continue;
+                String semType = QuizCacheStore.mapQuestionType(it.type);
+                boolean cacheable = QuizCacheStore.isCacheableType(semType);
                 JSONObject ro = new JSONObject();
                 ro.put("id", nonNull(it.id));
                 ro.put("fp", nonNull(it.fp));
                 ro.put("courseTitle", nonNull(it.courseTitle));
                 ro.put("chapterTitle", nonNull(it.chapterTitle));
                 ro.put("type", nonNull(it.type));
+                ro.put("cacheable", cacheable);
                 ro.put("stem", nonNull(it.stem));
                 JSONArray optArr = new JSONArray();
                 if (it.options != null) {
@@ -621,6 +690,7 @@ final class ModernUiBridge {
                 }
                 ro.put("options", optArr);
                 ro.put("aiAnswer", nonNull(it.aiAnswer));
+                ro.put("userNote", nonNull(it.userNote));
                 ro.put("confidence", it.confidence);
                 ro.put("reason", nonNull(it.reason));
                 ro.put("createdAt", it.createdAt);

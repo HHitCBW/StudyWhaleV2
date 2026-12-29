@@ -106,7 +106,14 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
 
     // 1Hz 主线程快照缓存：基于共享单例版本号实现 O(1) 复用，避免每秒全量排序
     private long cachedReviewVersion = -1L;
-    private List<ReviewQueueStore.ReviewItem> cachedReviewItems = Collections.emptyList();
+    private String cachedReviewFilterKey = "";
+    private ReviewQueueStore.QueryResult cachedReviewResult =
+            new ReviewQueueStore.QueryResult(0, 0, Collections.<ReviewQueueStore.ReviewItem>emptyList());
+    private String reviewQuery = "";
+    private String reviewTypeFilter = "all";
+    private int reviewLimit = ModernUiBridge.DEFAULT_REVIEW_PAGE_SIZE;
+    private boolean lastServiceRunning = false;
+    private boolean notifRequestedThisSession = false;
     private long cachedQuizVersion = -1L;
     private String cachedQuizQuery = null;
     private List<QuizCacheStore.Entry> cachedQuizEntries = Collections.emptyList();
@@ -177,10 +184,6 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             Prefs.saveFishLog(this, fl);
         } catch (Throwable ignored) {}
 
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1001);
-        }
         startLoginFlow();
         handleIncomingIntent(getIntent());
     }
@@ -430,6 +433,13 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             StudyState.needLogin = false;
             loadLoginPage();
         }
+        // 任务从运行态结束时，让章节缓存失效，重新展开即可看到最新进度
+        if (lastServiceRunning && !StudyState.serviceRunning) {
+            chapterCache.clear();
+            expandedCourseKeys.clear();
+        }
+        lastServiceRunning = StudyState.serviceRunning;
+
         // 同步后台服务推进的学习计划游标
         String latestPlanJson = Prefs.studyPlanJson(this);
         if (!latestPlanJson.equals(lastSyncedPlanJson)) {
@@ -610,6 +620,9 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         if (c == null) return;
         List<ChaoxingModels.Chapter> cached = chapterCache.get(courseKey);
         studyPlan.toggleChapterSelect(c, chapterId, cached);
+        if (!studyPlan.isSelected(courseKey) && selectedCourse != null && courseKey.equals(selectedCourse.key())) {
+            selectedCourse = null;
+        }
         persistPlanAndNotify();
     }
 
@@ -624,12 +637,17 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
     @Override
     public void onClearCourseChapters(String courseKey) {
         studyPlan.clearCourse(courseKey);
+        if (selectedCourse != null && courseKey != null && courseKey.equals(selectedCourse.key())) {
+            selectedCourse = null;
+        }
         persistPlanAndNotify();
     }
 
     @Override
     public void onMoveCourseOrder(String courseKey, int delta) {
-        if (studyPlan.moveOrder(courseKey, delta)) {
+        // 未启动的新计划调序时游标保持队首 0；仅在运行中或存在未完续学断点时才跟随原当前课程
+        boolean trackCursor = StudyState.serviceRunning || studyPlan.hasStartedProgress();
+        if (studyPlan.moveOrder(courseKey, delta, trackCursor)) {
             persistPlanAndNotify();
         }
     }
@@ -640,6 +658,60 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         if (c == null) return;
         studyPlan.toggleSequentialUnlock(c, enabled);
         persistPlanAndNotify();
+    }
+
+    @Override
+    public void onRestartPlanFromTop() {
+        if (StudyState.serviceRunning) {
+            toast("请先停止当前运行中的刷课任务");
+            return;
+        }
+        if (studyPlan.isEmpty()) {
+            toast("请先勾选至少一门课程或章节");
+            return;
+        }
+        studyPlan.resetAllProgress();
+        persistPlanAndNotify();
+        startStudyPlan();
+    }
+
+    @Override
+    public void onRetryFailedCourses() {
+        if (StudyState.serviceRunning) {
+            toast("请先停止当前运行中的刷课任务");
+            return;
+        }
+        PlanRunReport report = Prefs.lastRunReport(this);
+        if (report == null || !report.hasIssues()) {
+            toast("上次运行没有需要重试的失败课程");
+            return;
+        }
+        List<String> failedKeys = report.failedCourseKeys();
+        if (failedKeys.isEmpty()) {
+            toast("未找到可重试的失败课程记录");
+            return;
+        }
+        studyPlan.clearAll();
+        int added = 0;
+        for (String key : failedKeys) {
+            ChaoxingModels.Course c = findCourseByKey(key);
+            if (c != null && studyPlan.toggleCourseSelect(c)) {
+                added++;
+            }
+        }
+        if (added == 0) {
+            toast("请先刷新课程列表后再重试失败课程");
+            return;
+        }
+        selectedCourse = null;
+        persistPlanAndNotify();
+        toast("已将 " + added + " 门失败/受阻课程加入计划，点「开始刷课」重试");
+    }
+
+    @Override
+    public void onDismissRunReport() {
+        Prefs.saveLastRunReport(this, null);
+        syncModernShell();
     }
 
     private void deliverAiTestResult(final String slot, final AiProbe.Result res) {
@@ -854,15 +926,48 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
     }
 
     @Override
-    public List<ReviewQueueStore.ReviewItem> getReviewItems() {
+    public ReviewQueueStore.QueryResult getReviewQueryResult() {
         ReviewQueueStore store = reviewQueueStore;
-        if (store == null) return Collections.emptyList();
-        long ver = store.version();
-        if (ver != cachedReviewVersion) {
-            cachedReviewItems = store.listAll();
-            cachedReviewVersion = ver;
+        if (store == null) {
+            return new ReviewQueueStore.QueryResult(0, 0, Collections.<ReviewQueueStore.ReviewItem>emptyList());
         }
-        return cachedReviewItems;
+        long ver = store.version();
+        String key = reviewQuery + "\u001f" + reviewTypeFilter + "\u001f" + reviewLimit;
+        if (ver != cachedReviewVersion || !key.equals(cachedReviewFilterKey)) {
+            cachedReviewResult = store.query(reviewQuery, reviewTypeFilter, reviewLimit);
+            cachedReviewVersion = ver;
+            cachedReviewFilterKey = key;
+        }
+        return cachedReviewResult;
+    }
+
+    @Override
+    public String getReviewQuery() {
+        return reviewQuery;
+    }
+
+    @Override
+    public String getReviewTypeFilter() {
+        return reviewTypeFilter;
+    }
+
+    @Override
+    public int getReviewLimit() {
+        return reviewLimit;
+    }
+
+    @Override
+    public void onSetReviewFilter(String query, String typeFilter, int limit) {
+        reviewQuery = query == null ? "" : query.trim();
+        String tf = typeFilter == null ? "all" : typeFilter.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!"all".equals(tf) && !"objective".equals(tf) && !"subjective".equals(tf)) {
+            tf = "all";
+        }
+        reviewTypeFilter = tf;
+        reviewLimit = Math.max(ModernUiBridge.DEFAULT_REVIEW_PAGE_SIZE,
+                Math.min(ReviewQueueStore.MAX_ITEMS, limit));
+        cachedReviewVersion = -1L;
+        syncModernShell();
     }
 
     @Override
@@ -1156,45 +1261,93 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         });
     }
 
+    private void deliverReviewCommitResult(final boolean ok, final String kind, final String message) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (destroyed) return;
+                toast(message);
+                syncModernShell();
+                if (modernShell != null) {
+                    try {
+                        JSONObject j = new JSONObject();
+                        j.put("ok", ok);
+                        j.put("kind", kind == null ? "" : kind);
+                        j.put("message", message == null ? "" : message);
+                        modernShell.evalJs("window.__whaleReviewCommitResult && window.__whaleReviewCommitResult("
+                                + j.toString() + ");");
+                    } catch (Throwable ignored) {}
+                }
+            }
+        });
+    }
+
     @Override
     public void onCommitReviewToCache(final String reviewId, final String answerText) {
         if (reviewId == null || reviewId.trim().isEmpty() || answerText == null || answerText.trim().isEmpty()) {
-            toast("请先填写确认后的正确答案");
+            deliverReviewCommitResult(false, "cache", "请先填写确认后的正确答案");
             return;
         }
-        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) {
+            deliverReviewCommitResult(false, "cache", "后台任务不可用，请稍后重试");
+            return;
+        }
         final List<String> answers = splitAnswerLines(answerText);
+        if (answers.isEmpty()) {
+            deliverReviewCommitResult(false, "cache", "请先填写有效的正确答案");
+            return;
+        }
         bgExecutor.execute(new Runnable() {
             @Override public void run() {
                 ReviewQueueStore rStore = ensureReviewStore();
                 ReviewQueueStore.ReviewItem item = rStore.getById(reviewId);
                 if (item == null) {
-                    ui.post(new Runnable() {
-                        @Override public void run() { if (!destroyed) toast("待复核条目不存在"); }
-                    });
+                    deliverReviewCommitResult(false, "cache", "待复核条目不存在或已被移除");
                     return;
                 }
                 String semType = QuizCacheStore.mapQuestionType(item.type);
-                boolean cached = false;
-                if (QuizCacheStore.isCacheableType(semType)) {
-                    QuizCacheStore.Entry e = new QuizCacheStore.Entry();
-                    e.fp = item.fp;
-                    e.type = semType;
-                    e.stem = item.stem;
-                    e.options = item.options;
-                    e.answer = answers;
-                    e.confidence = 1.0;
-                    cached = ensureQuizStore().put(e);
+                if (!QuizCacheStore.isCacheableType(semType)) {
+                    deliverReviewCommitResult(false, "cache",
+                            "主观题不写入客观题库，请改用「保存个人笔记」或「仅标记已处理」");
+                    return;
+                }
+                QuizCacheStore.Entry e = new QuizCacheStore.Entry();
+                e.fp = item.fp;
+                e.type = semType;
+                e.stem = item.stem;
+                e.options = item.options;
+                e.answer = answers;
+                e.confidence = 1.0;
+                boolean cached = ensureQuizStore().put(e);
+                if (!cached) {
+                    deliverReviewCommitResult(false, "cache",
+                            "写入本地题库失败（请检查答案内容或是否被已有记录拒绝），原条目已保留");
+                    return;
                 }
                 rStore.resolve(reviewId);
-                final boolean fCached = cached;
-                ui.post(new Runnable() {
-                    @Override public void run() {
-                        if (destroyed) return;
-                        toast(fCached ? "已修订并入库到本地智能题库 ✓" : "主观题不入客观库，已标记为已处理");
-                        syncModernShell();
-                    }
-                });
+                deliverReviewCommitResult(true, "cache", "已保存修订到本地题库并移出待复核 ✓");
+            }
+        });
+    }
+
+    @Override
+    public void onSaveReviewNote(final String reviewId, final String noteText) {
+        if (reviewId == null || reviewId.trim().isEmpty() || noteText == null || noteText.trim().isEmpty()) {
+            deliverReviewCommitResult(false, "note", "请先填写笔记内容");
+            return;
+        }
+        if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) {
+            deliverReviewCommitResult(false, "note", "后台任务不可用，请稍后重试");
+            return;
+        }
+        bgExecutor.execute(new Runnable() {
+            @Override public void run() {
+                ReviewQueueStore rStore = ensureReviewStore();
+                boolean saved = rStore.updateNote(reviewId, noteText);
+                if (saved) {
+                    deliverReviewCommitResult(true, "note", "已保存为个人笔记（客观题库不变）✓");
+                } else {
+                    deliverReviewCommitResult(false, "note", "保存笔记失败：条目不存在或内容无效");
+                }
             }
         });
     }
@@ -1369,44 +1522,64 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             return;
         }
         if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        StudyState.ddlStatus = "loading";
+        StudyState.ddlError = "";
+        syncModernShell();
         bgExecutor.execute(new Runnable() {
             @Override public void run() {
+                java.net.HttpURLConnection conn = null;
                 try {
                     String url = "https://mooc2-ans.chaoxing.com/mooc2-ans/work/stu/work?status=0";
-                    String ck = CookieManager.getInstance().getCookie(url);
-                    if (ck == null || ck.trim().isEmpty()) return;
-                    java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-                    conn.setRequestMethod("GET");
-                    conn.setConnectTimeout(8000);
-                    conn.setReadTimeout(10000);
-                    conn.setInstanceFollowRedirects(false);
-                    conn.setRequestProperty("User-Agent", StudyWebService.DESKTOP_UA);
-                    conn.setRequestProperty("Cookie", ck);
-                    int code = conn.getResponseCode();
-                    if (code >= 200 && code < 300) {
-                        java.io.BufferedReader br = new java.io.BufferedReader(
-                                new java.io.InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
-                        StringBuilder sb = new StringBuilder();
-                        String line;
-                        while ((line = br.readLine()) != null && sb.length() < 300000) sb.append(line).append('\n');
-                        br.close();
-                        String html = sb.toString();
-                        org.json.JSONArray arr = new org.json.JSONArray();
-                        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
-                                "class=\"[^\"]*overHidden2[^\"]*\"[^>]*>\\s*([^<]{2,80})\\s*<").matcher(html);
-                        while (m.find() && arr.length() < 8) {
-                            String title = m.group(1).replaceAll("\\s+", " ").trim();
-                            if (!title.isEmpty()) {
-                                org.json.JSONObject item = new org.json.JSONObject();
-                                item.put("title", title);
-                                item.put("status", "未提交");
-                                arr.put(item);
+                    String ck = readChaoxingCookie(url);
+                    if (ck == null || ck.trim().isEmpty()) {
+                        StudyState.ddlStatus = "error";
+                        StudyState.ddlError = "未获取到登录凭据，请重新登录后再试";
+                    } else {
+                        conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                        conn.setRequestMethod("GET");
+                        conn.setConnectTimeout(8000);
+                        conn.setReadTimeout(10000);
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setRequestProperty("User-Agent", StudyWebService.DESKTOP_UA);
+                        conn.setRequestProperty("Cookie", ck);
+                        int code = conn.getResponseCode();
+                        if (code >= 200 && code < 300) {
+                            java.io.BufferedReader br = new java.io.BufferedReader(
+                                    new java.io.InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
+                            StringBuilder sb = new StringBuilder();
+                            String line;
+                            while ((line = br.readLine()) != null && sb.length() < 300000) sb.append(line).append('\n');
+                            br.close();
+                            ChaoxingModels.DdlParseResult parsed = ChaoxingModels.parseDdlItems(sb.toString(), 8);
+                            org.json.JSONArray arr = new org.json.JSONArray();
+                            for (ChaoxingModels.DdlItem it : parsed.items) {
+                                org.json.JSONObject jo = new org.json.JSONObject();
+                                jo.put("title", it.title);
+                                jo.put("status", it.status);
+                                jo.put("deadline", it.deadline);
+                                arr.put(jo);
                             }
+                            StudyState.ddlItemsJson = arr.toString();
+                            StudyState.ddlHasMore = parsed.hasMore;
+                            StudyState.ddlLastSyncAt = System.currentTimeMillis();
+                            StudyState.ddlStatus = "ok";
+                            StudyState.ddlError = "";
+                        } else {
+                            // 同步失败时保留旧列表不清空，并明确标记同步失败
+                            StudyState.ddlStatus = "error";
+                            StudyState.ddlError = (code == 302 || code == 401 || code == 403)
+                                    ? "登录态可能已过期（HTTP " + code + "）"
+                                    : "同步失败（HTTP " + code + "）";
                         }
-                        StudyState.ddlItemsJson = arr.toString();
                     }
-                    conn.disconnect();
-                } catch (Throwable ignored) {}
+                } catch (Throwable t) {
+                    StudyState.ddlStatus = "error";
+                    StudyState.ddlError = "网络异常：" + t.getClass().getSimpleName();
+                } finally {
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Throwable ignored) {}
+                    }
+                }
                 ui.post(new Runnable() {
                     @Override public void run() {
                         if (!destroyed) syncModernShell();
@@ -1477,13 +1650,10 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             openLoginOverlay(false);
             return;
         }
+        // 以学习计划为唯一执行依据，绝不从历史 selectedCourse 隐式回填旧课程
         if (studyPlan.isEmpty()) {
-            if (selectedCourse != null) {
-                studyPlan.toggleCourseSelect(selectedCourse);
-            } else {
-                toast("请先勾选至少一门课程");
-                return;
-            }
+            toast("请先在下方勾选至少一门课程或章节");
+            return;
         }
         startStudyPlan();
     }
@@ -1822,6 +1992,10 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         selectedCourse = null;
         courses.clear();
         StudyState.ddlItemsJson = "[]";
+        StudyState.ddlStatus = "idle";
+        StudyState.ddlError = "";
+        StudyState.ddlLastSyncAt = 0L;
+        StudyState.ddlHasMore = false;
         StudyState.userPaused = false;
 
         // 清除学习计划持久化键与章节展开缓存，但不触碰 quiz_cache.json / review_queue.json
@@ -1875,6 +2049,14 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
         courses.clear();
         courses.addAll(res.courses);
         selectedCourse = null;
+        // 刷新课程后让旧章节缓存失效，重新展开即可拿到最新完成进度
+        chapterCache.clear();
+        expandedCourseKeys.clear();
+        StudyState.ddlItemsJson = "[]";
+        StudyState.ddlStatus = "idle";
+        StudyState.ddlError = "";
+        StudyState.ddlLastSyncAt = 0L;
+        StudyState.ddlHasMore = false;
         chapterSummaryText = "";
         chapterHintText = courses.isEmpty()
                 ? "未读到课程，可退出重新登录后重试"
@@ -1902,6 +2084,12 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             toast("学习通登录已失效，请重新扫码");
             openLoginOverlay(true);
             return;
+        }
+        // 仅在真正启动后台学习时按需请求通知权限（用于进度通知与异常提醒，拒绝也不阻塞运行）
+        if (!notifRequestedThisSession && Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            notifRequestedThisSession = true;
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1001);
         }
         if (studyPlan.currentIndex() >= studyPlan.size()) {
             studyPlan.resetCursor();

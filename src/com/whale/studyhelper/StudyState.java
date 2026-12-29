@@ -34,6 +34,10 @@ public final class StudyState {
     public static volatile String currentChapterId = "";
     public static volatile boolean userPaused = false;
     public static volatile String ddlItemsJson = "[]";
+    public static volatile String ddlStatus = "idle"; // idle / loading / ok / error
+    public static volatile String ddlError = "";
+    public static volatile long ddlLastSyncAt = 0L;
+    public static volatile boolean ddlHasMore = false;
 
     private static final int MAX_LOGS = 80;
     private static final List<String> LOGS = Collections.synchronizedList(new ArrayList<String>());

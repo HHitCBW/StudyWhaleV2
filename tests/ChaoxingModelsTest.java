@@ -340,6 +340,27 @@ public class ChaoxingModelsTest {
             server.stop(0);
         }
 
+        // v3.1.2 #07：parseDdlItems 覆盖 0 条、超过 8 条截断标记、可靠截止时间提取与升序排序
+        ChaoxingModels.DdlParseResult ddlEmpty = ChaoxingModels.parseDdlItems("", 8);
+        check("parseDdlItems empty -> 0 items & !hasMore", ddlEmpty.items.isEmpty() && !ddlEmpty.hasMore);
+
+        StringBuilder ddlHtml = new StringBuilder();
+        ddlHtml.append("<li><p class=\"overHidden2\">无截止时间练习</p><span>未提交</span></li>");
+        ddlHtml.append("<li><p class=\"overHidden2\">较晚作业</p><span>截止时间：2026-12-31 23:59</span></li>");
+        ddlHtml.append("<li><p class=\"overHidden2\">最早作业</p><span>截止时间：2026-12-30 18:00</span></li>");
+        for (int k = 1; k <= 8; k++) {
+            ddlHtml.append("<li><p class=\"overHidden2\">常规作业").append(k).append("</p><span>未提交</span></li>");
+        }
+        ChaoxingModels.DdlParseResult ddlMany = ChaoxingModels.parseDdlItems(ddlHtml.toString(), 8);
+        check("parseDdlItems >8 caps at 8 and marks hasMore",
+                ddlMany.items.size() == 8 && ddlMany.hasMore && ddlMany.totalDetected == 11);
+        check("parseDdlItems sorts dated items ascending before undated",
+                "最早作业".equals(ddlMany.items.get(0).title)
+                        && "2026-12-30 18:00".equals(ddlMany.items.get(0).deadline)
+                        && "较晚作业".equals(ddlMany.items.get(1).title)
+                        && "2026-12-31 23:59".equals(ddlMany.items.get(1).deadline)
+                        && ddlMany.items.get(2).deadline.isEmpty());
+
         System.out.println("RESULT passed=" + passed + " failed=" + failed);
         if (failed > 0) System.exit(1);
     }

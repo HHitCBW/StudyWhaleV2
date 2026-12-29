@@ -34,6 +34,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests\js\v3_features_regression.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests\js\modern_ui_regression.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install Android SDK 34 build-tools & platform
         shell: pwsh
@@ -59,6 +61,7 @@ jobs:
             "src\com\whale\studyhelper\Haptics.java",
             "src\com\whale\studyhelper\MiniJson.java",
             "src\com\whale\studyhelper\NetGuard.java",
+            "src\com\whale\studyhelper\PlanRunReport.java",
             "src\com\whale\studyhelper\Prefs.java",
             "src\com\whale\studyhelper\QuizCacheStore.java",
             "src\com\whale\studyhelper\ReviewQueueStore.java",
@@ -82,6 +85,7 @@ jobs:
             "tests\GuardPolicyTest.java",
             "tests\MiniJsonTest.java",
             "tests\NetGuardTest.java",
+            "tests\PlanRunReportTest.java",
             "tests\QuizCacheStoreTest.java",
             "tests\ReviewQueueStoreTest.java",
             "tests\SpringInterpolatorTest.java",
@@ -105,6 +109,7 @@ jobs:
             "GuardPolicyTest",
             "MiniJsonTest",
             "NetGuardTest",
+            "PlanRunReportTest",
             "QuizCacheStoreTest",
             "ReviewQueueStoreTest",
             "SpringInterpolatorTest",

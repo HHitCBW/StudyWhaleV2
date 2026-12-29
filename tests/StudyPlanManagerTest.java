@@ -336,6 +336,59 @@ public class StudyPlanManagerTest {
         check("resetAllProgress clears cursor and all completedChapterIds",
                 bpRestored.currentIndex() == 0 && bpRestored.get(c2.key()).completedChapterIds.isEmpty());
 
+        // 14. v3.1.2 #02：新计划调序从队首 B->A->C 走完不漏 B；续学调序保留当前进度不重做已完成项
+        StudyPlanManager fresh = new StudyPlanManager();
+        fresh.toggleCourseSelect(c1); // A
+        fresh.toggleCourseSelect(c2); // B
+        fresh.toggleCourseSelect(c3); // C
+        check("fresh plan hasStartedProgress == false", !fresh.hasStartedProgress());
+        check("fresh moveOrder B up with trackActiveCursor=false -> true", fresh.moveOrder(c2.key(), -1, false));
+        StudyPlanManager freshRestored = StudyPlanManager.fromJson(fresh.toJson());
+        check("fresh order saved as B->A->C with cursor at 0",
+                freshRestored.currentIndex() == 0
+                        && c2.key().equals(freshRestored.current().courseKey));
+        java.util.List<String> walked = new java.util.ArrayList<String>();
+        while (freshRestored.current() != null) {
+            walked.add(freshRestored.current().courseKey);
+            freshRestored.advanceNext();
+        }
+        check("fresh plan walks all three B->A->C without skipping B",
+                Arrays.asList(c2.key(), c1.key(), c3.key()).equals(walked));
+
+        // 续学场景：执行到 A (index 1, B 已完成)，调序时 trackActiveCursor=true 保留在 A 不重做 B
+        StudyPlanManager resume = StudyPlanManager.fromJson(fresh.toJson());
+        resume.advanceNext(); // 现在 currentIndex=1 (A)
+        check("resume plan hasStartedProgress == true", resume.hasStartedProgress() && c1.key().equals(resume.current().courseKey));
+        check("resume moveOrder C up with trackActiveCursor=true keeps cursor on A",
+                resume.moveOrder(c3.key(), -1, true) && c1.key().equals(resume.current().courseKey));
+
+        // 15. v3.1.2 #06：“隐藏结课”判定与 selectedCount 解耦
+        List<ChaoxingModels.Chapter> calcCatalog = Arrays.asList(
+                makeChapter("2001", "已完成1", true, false),
+                makeChapter("2002", "未完成2", false, false)
+        );
+        List<ChaoxingModels.Chapter> physFinished = Arrays.asList(
+                makeChapter("3001", "已完成1", true, false),
+                makeChapter("3002", "已完成2", true, false)
+        );
+        List<ChaoxingModels.Chapter> lockedOnly = Arrays.asList(
+                makeChapter("4001", "已完成1", true, false),
+                makeChapter("4002", "未解锁2", false, true)
+        );
+        check("unselected course with 1 pending chapter MUST NOT be hidden",
+                !StudyPlanManager.isCourseFinishedForFilter(false, calcCatalog)
+                        && StudyPlanManager.pendingChapterCount(calcCatalog) == 1);
+        check("unselected fully finished course IS hidden",
+                StudyPlanManager.isCourseFinishedForFilter(false, physFinished)
+                        && StudyPlanManager.pendingChapterCount(physFinished) == 0);
+        check("selected fully finished course MUST NOT be hidden",
+                !StudyPlanManager.isCourseFinishedForFilter(true, physFinished));
+        check("unloaded / empty / locked courses MUST NOT be hidden",
+                !StudyPlanManager.isCourseFinishedForFilter(false, null)
+                        && StudyPlanManager.pendingChapterCount(null) == -1
+                        && !StudyPlanManager.isCourseFinishedForFilter(false, Collections.<ChaoxingModels.Chapter>emptyList())
+                        && !StudyPlanManager.isCourseFinishedForFilter(false, lockedOnly));
+
         System.out.println("RESULT passed=" + passed + " failed=" + failed);
         if (failed > 0) System.exit(1);
     }

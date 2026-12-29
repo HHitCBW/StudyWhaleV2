@@ -37,7 +37,8 @@ public class StudyTileService extends TileService {
             } catch (Throwable ignored) {}
         } else {
             StudyPlanManager plan = Prefs.studyPlan(this);
-            if (plan != null && !plan.isEmpty()) {
+            boolean overlayOk = android.provider.Settings.canDrawOverlays(this);
+            if (plan != null && !plan.isEmpty() && overlayOk) {
                 Intent it = new Intent(this, StudyWebService.class);
                 it.setAction(StudyWebService.ACTION_START_PLAN);
                 try {

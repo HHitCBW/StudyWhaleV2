@@ -60,6 +60,8 @@ public final class Prefs {
     public static final String K_WELCOME_HINT_SHOWN = "welcome_hint_shown";
     /** 两级课程/章节学习计划队列 JSON（StudyPlanManager 持久化）。 */
     public static final String K_STUDY_PLAN_JSON = "study_plan_json";
+    /** 最近一次学习计划运行结果清单 JSON（PlanRunReport 持久化）。 */
+    public static final String K_LAST_RUN_REPORT_JSON = "last_run_report_json";
     /** 挂机护栏：仅在 Wi-Fi 下学习。 */
     public static final String K_GUARD_WIFI_ONLY = "guard_wifi_only";
     /** 挂机护栏：最低电量百分比（0 表示禁用，限制在 0..50）。 */
@@ -201,6 +203,26 @@ public final class Prefs {
         saveStudyPlanJson(c, plan == null ? "" : plan.toJson());
     }
 
+    /** 读取最近一次计划运行结果清单 JSON（默认空串）。 */
+    public static String lastRunReportJson(Context c) {
+        String v = sp(c).getString(K_LAST_RUN_REPORT_JSON, "");
+        return v == null ? "" : v;
+    }
+
+    /** 加载最近一次计划运行结果清单。 */
+    public static PlanRunReport lastRunReport(Context c) {
+        return PlanRunReport.fromJson(lastRunReportJson(c));
+    }
+
+    /** 保存最近一次计划运行结果清单；report 为 null 或空时移除键。 */
+    public static void saveLastRunReport(Context c, PlanRunReport report) {
+        if (report == null || report.isEmpty()) {
+            sp(c).edit().remove(K_LAST_RUN_REPORT_JSON).apply();
+            return;
+        }
+        sp(c).edit().putString(K_LAST_RUN_REPORT_JSON, report.toJson()).apply();
+    }
+
     public static boolean guardWifiOnly(Context c) {
         return sp(c).getBoolean(K_GUARD_WIFI_ONLY, false);
     }
@@ -291,13 +313,12 @@ public final class Prefs {
         if (courseKey == null || courseKey.trim().isEmpty()) return;
         try {
             JSONObject root = new JSONObject(courseOverridesJson(c));
-            if (speedPct <= 0 && autoSubmitMode < 0) {
+            // 自动提交统一由设置中的全局开关控制，单课覆写仅保留播放倍速
+            if (speedPct < 100 || speedPct > 200) {
                 root.remove(courseKey);
             } else {
                 JSONObject item = new JSONObject();
-                if (speedPct >= 100 && speedPct <= 200) item.put("speed", speedPct);
-                else item.put("speed", 0);
-                item.put("autoSubmit", autoSubmitMode); // -1=跟随全局, 0=仅暂存, 1=允许自动提交
+                item.put("speed", speedPct);
                 root.put(courseKey, item);
             }
             sp(c).edit().putString(K_COURSE_OVERRIDES_JSON, root.toString()).apply();
@@ -535,7 +556,7 @@ public final class Prefs {
         return scriptConfigJson(c, "");
     }
 
-    /** 支持按 courseKey 应用课程级倍速/自动提交覆写与外置 DOM 规则补丁的 cxConfig JSON。 */
+    /** 支持按 courseKey 应用课程级倍速覆写与外置 DOM 规则补丁的 cxConfig JSON（自动提交统一由全局开关控制）。 */
     public static String scriptConfigJson(Context c, String courseKey) {
         try {
             int effSpeed = speedPercent(c);
@@ -544,9 +565,6 @@ public final class Prefs {
             if (ov != null) {
                 int ovSpeed = ov.optInt("speed", 0);
                 if (ovSpeed >= 100 && ovSpeed <= 200) effSpeed = ovSpeed;
-                int ovSub = ov.optInt("autoSubmit", -1);
-                if (ovSub == 0) effAutoSubmit = false;
-                else if (ovSub == 1) effAutoSubmit = true;
             }
             JSONObject o = new JSONObject();
             o.put("speed", effSpeed / 100.0);

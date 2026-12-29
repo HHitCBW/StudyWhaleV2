@@ -158,6 +158,7 @@ public class StudyWebService extends Service {
     private final AtomicLong planGeneration = new AtomicLong(0L);
     private boolean planModeActive = false;
     private StudyPlanManager activePlan = new StudyPlanManager();
+    private PlanRunReport activeRunReport = null;
     private StudyPlanManager.CourseSelection activeSelection = null;
     private List<ChaoxingModels.Chapter> currentCourseCatalog = new ArrayList<ChaoxingModels.Chapter>();
     private List<ChaoxingModels.Chapter> currentTargets = new ArrayList<ChaoxingModels.Chapter>();
@@ -378,6 +379,9 @@ public class StudyWebService extends Service {
         if (ACTION_START_PLAN.equals(action)) {
             resetSessionTransients();
             clearDeferredUrl();
+            StudyPlanManager initPlan = Prefs.studyPlan(this);
+            activeRunReport = new PlanRunReport(System.currentTimeMillis(), initPlan.size());
+            Prefs.saveLastRunReport(this, activeRunReport);
             if (!evaluateGuardTick()) {
                 return START_NOT_STICKY;
             }
@@ -792,11 +796,27 @@ public class StudyWebService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    private PlanRunReport ensureRunReport() {
+        if (activeRunReport == null) {
+            PlanRunReport saved = Prefs.lastRunReport(this);
+            if (!saved.isEmpty() && saved.finishedAt() == 0L) {
+                activeRunReport = saved;
+            } else {
+                activeRunReport = new PlanRunReport(System.currentTimeMillis(), activePlan.size());
+            }
+        }
+        return activeRunReport;
+    }
+
     private void onCourseChaptersLoaded(long gen, StudyPlanManager.CourseSelection sel,
                                         ChaoxingModels.ChapterParseResult res) {
         if (destroyed || gen != planGeneration.get()) return;
         if (res == null) {
-            StudyState.log("读取课程目录异常，跳过当前课程");
+            StudyState.lastError = "读取课程目录异常（返回为空）";
+            StudyState.log(StudyState.lastError + "，跳过当前课程");
+            PlanRunReport r = ensureRunReport();
+            r.recordCourseCatalogFailed(sel.courseKey, sel.title, "目录返回为空", System.currentTimeMillis());
+            Prefs.saveLastRunReport(this, r);
             advanceToNextCourseOrFinish();
             return;
         }
@@ -812,6 +832,9 @@ public class StudyWebService extends Service {
             }
             StudyState.lastError = "读取目录失败：" + res.error;
             StudyState.log(StudyState.lastError + "，切换下一门课程");
+            PlanRunReport r = ensureRunReport();
+            r.recordCourseCatalogFailed(sel.courseKey, sel.title, res.error, System.currentTimeMillis());
+            Prefs.saveLastRunReport(this, r);
             advanceToNextCourseOrFinish();
             return;
         }
@@ -926,6 +949,10 @@ public class StudyWebService extends Service {
                             }
                             if (studyUrl == null || studyUrl.isEmpty() || !NetGuard.isTrustedWebUrl(studyUrl)) {
                                 StudyState.log("章节地址无效或不受信任，跳过章节：" + ch.title);
+                                PlanRunReport r = ensureRunReport();
+                                r.recordChapterFailed(sel.courseKey, sel.title, ch.id, ch.title,
+                                        "章节地址无效或不受信任", System.currentTimeMillis());
+                                Prefs.saveLastRunReport(StudyWebService.this, r);
                                 advanceChapterOrCourseAfterFinish(ch.id);
                                 return;
                             }
@@ -951,6 +978,10 @@ public class StudyWebService extends Service {
         }
         String chName = StudyState.chapterTitle.isEmpty() ? effectiveId : StudyState.chapterTitle;
         StudyState.log("章节已完成：" + chName + (reason.isEmpty() ? "" : "（" + reason + "）"));
+        PlanRunReport r = ensureRunReport();
+        r.recordChapterConfirmed(activeSelection.courseKey, activeSelection.title, effectiveId, chName,
+                System.currentTimeMillis());
+        Prefs.saveLastRunReport(this, r);
         if (!effectiveId.isEmpty() && activePlan.markChapterCompleted(activeSelection.courseKey, effectiveId)) {
             Prefs.saveStudyPlan(this, activePlan);
         }
@@ -982,6 +1013,10 @@ public class StudyWebService extends Service {
         if (destroyed || gen != planGeneration.get() || activeSelection == null) return;
         if (unlockRetryCount >= UNLOCK_BACKOFF_MS.length) {
             StudyState.log("闯关受阻：重试 3 次后下一节仍未解锁，跳过本课");
+            PlanRunReport r = ensureRunReport();
+            r.recordCourseUnlockBlocked(activeSelection.courseKey, activeSelection.title,
+                    "重试 3 次后下一节仍未解锁", System.currentTimeMillis());
+            Prefs.saveLastRunReport(this, r);
             postAlertNotification("闯关受阻：下一节尚未解锁",
                     "可能存在未提交测验或教师定时开放，已跳过本课", false, false);
             advanceToNextCourseOrFinish();
@@ -1158,15 +1193,20 @@ public class StudyWebService extends Service {
             return;
         }
         flushFishLog(System.currentTimeMillis());
+        PlanRunReport report = ensureRunReport();
+        report.markFinished(System.currentTimeMillis());
+        Prefs.saveLastRunReport(this, report);
+
         activePlan.resetAllProgress();
         Prefs.saveStudyPlan(this, activePlan);
         StudyState.queueProgress = "";
         StudyState.currentCourseKey = "";
         StudyState.currentChapterId = "";
-        StudyState.status = "刷课任务已全部完成";
-        StudyState.log("刷课任务已全部完成，自动停止后台服务");
-        postAlertNotification("刷课任务已全部完成",
-                "已选课程与章节已全部学完，后台服务已自动停止", false, false);
+        String finalTitle = report.summaryTitle();
+        String finalMsg = report.summaryMessage();
+        StudyState.status = finalTitle;
+        StudyState.log(finalTitle + "：" + finalMsg + "，后台服务已自动停止");
+        postAlertNotification(finalTitle, finalMsg, false, false);
         stoppedByUser = true;
         stopSelf();
     }
@@ -1368,6 +1408,11 @@ public class StudyWebService extends Service {
         if (planModeActive && activeSelection != null) {
             pageErrorRetryCount = 0;
             StudyState.log("连续 " + PAGE_ERROR_BACKOFF_MS.length + " 次页面加载失败，跳过当前章节继续后续计划");
+            PlanRunReport r = ensureRunReport();
+            r.recordChapterFailed(activeSelection.courseKey, activeSelection.title,
+                    StudyState.currentChapterId, StudyState.chapterTitle,
+                    StudyState.lastError, System.currentTimeMillis());
+            Prefs.saveLastRunReport(this, r);
             advanceChapterOrCourseAfterFinish(StudyState.currentChapterId);
         } else {
             StudyState.status = "页面加载失败，请检查网络";
