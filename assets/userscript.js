@@ -270,28 +270,58 @@
     });
   }
 
-  function waitElementLoaded(win, selector, timeoutMs = 60000) {
+  function waitElementLoaded(win, selector, timeoutMs = 60000, ctrl) {
     timeoutMs = Math.round(timeoutMs * ruleNum('waitScale', 1));
+    const targetCtrl = ctrl || activeCtrl;
     return new Promise((resolve, reject) => {
+      if (!isCtrlAlive(targetCtrl)) { reject(new Error('controller_disposed')); return; }
+      let done = false;
+      let timer = null;
+      const finish = (ok, err) => {
+        if (done) return;
+        done = true;
+        if (timer !== null) { try { clearInterval(timer); } catch (e) {} timer = null; }
+        if (ok) resolve();
+        else reject(err);
+      };
+      if (targetCtrl && typeof targetCtrl.addCleanup === 'function') {
+        targetCtrl.addCleanup(() => finish(false, new Error('controller_disposed')));
+      }
       const start = Date.now();
-      const timer = setInterval(() => {
+      timer = setInterval(() => {
+        if (!isCtrlAlive(targetCtrl)) { finish(false, new Error('controller_disposed')); return; }
         try {
-          if (win.document.querySelector(selector)) { clearInterval(timer); resolve(); return; }
+          if (win.document.querySelector(selector)) { finish(true); return; }
         } catch (e) { /* iframe 未就绪 */ }
-        if (Date.now() - start > timeoutMs) { clearInterval(timer); reject(new Error('等待元素超时: ' + selector)); }
+        if (Date.now() - start > timeoutMs) { finish(false, new Error('等待元素超时: ' + selector)); }
       }, 200);
     });
   }
 
-  function waitIframeLoaded(iframe, timeoutMs = 60000) {
+  function waitIframeLoaded(iframe, timeoutMs = 60000, ctrl) {
     timeoutMs = Math.round(timeoutMs * ruleNum('waitScale', 1));
+    const targetCtrl = ctrl || activeCtrl;
     return new Promise((resolve, reject) => {
+      if (!isCtrlAlive(targetCtrl)) { reject(new Error('controller_disposed')); return; }
+      let done = false;
+      let timer = null;
+      const finish = (ok, err) => {
+        if (done) return;
+        done = true;
+        if (timer !== null) { try { clearInterval(timer); } catch (e) {} timer = null; }
+        if (ok) resolve();
+        else reject(err);
+      };
+      if (targetCtrl && typeof targetCtrl.addCleanup === 'function') {
+        targetCtrl.addCleanup(() => finish(false, new Error('controller_disposed')));
+      }
       const start = Date.now();
-      const timer = setInterval(() => {
+      timer = setInterval(() => {
+        if (!isCtrlAlive(targetCtrl)) { finish(false, new Error('controller_disposed')); return; }
         try {
-          if (iframe.contentDocument && iframe.contentDocument.readyState === 'complete') { clearInterval(timer); resolve(); return; }
+          if (iframe.contentDocument && iframe.contentDocument.readyState === 'complete') { finish(true); return; }
         } catch (e) { /* ignore */ }
-        if (Date.now() - start > timeoutMs) { clearInterval(timer); reject(new Error('iframe 加载超时')); }
+        if (Date.now() - start > timeoutMs) { finish(false, new Error('iframe 加载超时')); }
       }, 200);
     });
   }
@@ -3308,33 +3338,40 @@
 
   async function pdfTask(iframe) {
     await waitIframeLoaded(iframe);
+    if (!isCtrlAlive()) return;
     const win = iframe.contentWindow;
     try {
       const pan = win.document.querySelector('#panView');
       if (pan && pan.contentWindow) {
         const pw = pan.contentWindow;
         pw.scrollTo(0, pw.document.body.scrollHeight);
-        await sleep(1);
+        await sleepCancelable(1, activeCtrl);
+        if (!isCtrlAlive()) return;
         pw.scrollTo(0, pw.document.body.scrollHeight);
       } else {
         win.scrollTo(0, win.document.body.scrollHeight);
       }
     } catch (e) { /* ignore */ }
-    await sleep(1);
+    await sleepCancelable(1, activeCtrl);
+    if (!isCtrlAlive()) return;
     log('✓ 文档任务处理完成');
   }
 
   // 图片任务点:没有视频,打开后"看完"图片即完成(停留 + 轻微滚动模拟查看)
   async function imageTask(iframe) {
     await waitIframeLoaded(iframe);
+    if (!isCtrlAlive()) return;
     const win = iframe.contentWindow;
     try {
       win.scrollTo(0, win.document.body.scrollHeight);
-      await sleep(0.5);
+      await sleepCancelable(0.5, activeCtrl);
+      if (!isCtrlAlive()) return;
       win.scrollTo(0, 0);
     } catch (e) { /* ignore */ }
     log('🖼 图片任务:已打开并停留查看...', 'ok');
-    await randomSleep(5, 8);
+    const staySec = Math.floor(Math.random() * 4) + 5;
+    await sleepCancelable(staySec, activeCtrl);
+    if (!isCtrlAlive()) return;
     log('✓ 图片任务处理完成');
   }
 
@@ -3389,6 +3426,7 @@
       } else {
         log(`📝 章节测验${workStyle ? '(作业结构)' : ''},共 ${totalCount} 题`, 'ok');
         for (let i = 0; i < els.length; i++) {
+          if (!isCtrlAlive() || PAUSED || GUARD_PAUSED) return;
           const el = els[i];
           const q = workStyle ? extractWorkQuestion(el, win) : extractQuizQuestion(el, win);
           if (!q) {
@@ -3406,8 +3444,11 @@
           }
           const isSubj = SUBJECTIVE_QUESTION_TYPES.has(typeStr);
           if (isSubj) subjectiveCount++;
-          await randomSleep(CONFIG.answerIntervalMin, CONFIG.answerIntervalMax);
+          const waitSec = Math.floor(Math.random() * (CONFIG.answerIntervalMax - CONFIG.answerIntervalMin + 1)) + CONFIG.answerIntervalMin;
+          await sleepCancelable(waitSec, activeCtrl, () => PAUSED || GUARD_PAUSED);
+          if (!isCtrlAlive() || PAUSED || GUARD_PAUSED) return;
           const answers = await getAnswers(q);
+          if (!isCtrlAlive() || PAUSED || GUARD_PAUSED) return;
           const qConf = (answers && typeof answers.confidence === 'number' && Number.isFinite(answers.confidence))
             ? Math.max(0, Math.min(1, answers.confidence))
             : 0;
@@ -3518,7 +3559,10 @@
       } else {
         log(`📝 作业页,共 ${totalCount} 题(填写后不会自动交卷,请检查后手动提交)`, 'ok');
         for (let i = 0; i < els.length; i++) {
-          await randomSleep(CONFIG.answerIntervalMin, CONFIG.answerIntervalMax);
+          if (!isCtrlAlive() || PAUSED || GUARD_PAUSED) return;
+          const waitSec = Math.floor(Math.random() * (CONFIG.answerIntervalMax - CONFIG.answerIntervalMin + 1)) + CONFIG.answerIntervalMin;
+          await sleepCancelable(waitSec, activeCtrl, () => PAUSED || GUARD_PAUSED);
+          if (!isCtrlAlive() || PAUSED || GUARD_PAUSED) return;
           const q = extractWorkQuestion(els[i], window);
           if (!q) {
             log(`第 ${i + 1}/${totalCount} 题 ✗ 解析失败`, 'warn');
@@ -3534,6 +3578,7 @@
           }
           if (SUBJECTIVE_QUESTION_TYPES.has(typeStr)) subjectiveCount++;
           const answers = await getAnswers(q);
+          if (!isCtrlAlive() || PAUSED || GUARD_PAUSED) return;
           const qConf = (answers && typeof answers.confidence === 'number' && Number.isFinite(answers.confidence))
             ? Math.max(0, Math.min(1, answers.confidence))
             : 0;
@@ -3869,7 +3914,7 @@
       log('⏹ 平台提示:今日视频任务点已达上限,跳过视频任务(明天恢复),只处理学习检测', 'warn');
     }
     // 0) 顶层题目(新版弹题/判断题直接渲染在顶层 document)
-    await topLevelQuiz();
+    try { await topLevelQuiz(); } catch (e) { log('顶层题目处理异常: ' + e.message, 'err'); }
     if (shouldStop()) return;
     // 1) 学习检测:点击 tab → 等 work iframe → 做题;若无 work iframe 则尝试顶层题目
     if (CONFIG.autoWork) {
@@ -3885,12 +3930,16 @@
           if (!workFrame) await sleepCancelable(1, activeCtrl);
         }
         if (shouldStop()) return;
-        if (workFrame) {
-          await workTask(workFrame);
-          log('✓ 学习检测完成', 'ok');
-        } else {
-          log('学习检测 tab 已点,但未找到 work iframe,尝试顶层题目', 'warn');
-          await topLevelQuiz();
+        try {
+          if (workFrame) {
+            await workTask(workFrame);
+            log('✓ 学习检测完成', 'ok');
+          } else {
+            log('学习检测 tab 已点,但未找到 work iframe,尝试顶层题目', 'warn');
+            await topLevelQuiz();
+          }
+        } catch (e) {
+          log('学习检测处理异常: ' + e.message, 'err');
         }
       }
     }
@@ -3906,7 +3955,7 @@
       }
       if (shouldStop()) return;
       if (videoFrame && CONFIG.autoVideo) {
-        await videoTask(videoFrame, cardsWin);
+        try { await videoTask(videoFrame, cardsWin); } catch (e) { log('视频任务处理异常: ' + e.message, 'err'); }
       }
     }
     if (shouldStop()) return;
@@ -3914,14 +3963,18 @@
     {
       const fs = Array.from(cardsWin.document.querySelectorAll('iframe'));
       const imgFrame = fs.find((f) => /\/ananas\/modules\/(img|image|picture)\//.test(String(f.src || '')));
-      if (imgFrame && !shouldStop()) await imageTask(imgFrame);
+      if (imgFrame && !shouldStop()) {
+        try { await imageTask(imgFrame); } catch (e) { log('图片任务处理异常: ' + e.message, 'err'); }
+      }
     }
     if (shouldStop()) return;
     // 3.5) PDF/文档任务(纯 PDF 单模块卡片,如 3.8 节)
     {
       const fs = Array.from(cardsWin.document.querySelectorAll('iframe'));
       const pdfFrame = fs.find((f) => /\/ananas\/modules\/pdf\//.test(String(f.src || '')));
-      if (pdfFrame && !shouldStop()) await pdfTask(pdfFrame);
+      if (pdfFrame && !shouldStop()) {
+        try { await pdfTask(pdfFrame); } catch (e) { log('文档任务处理异常: ' + e.message, 'err'); }
+      }
     }
     if (shouldStop()) return;
     // 4) 切下一节
@@ -3974,9 +4027,17 @@
     if (!cardsIframe && !topLevel) {
       const deadline = Date.now() + 30000;
       while (!cardsIframe && Date.now() < deadline) {
+        if (!isCtrlAlive() || PAUSED || GUARD_PAUSED) {
+          if (PAUSED || GUARD_PAUSED) lastIframeUrl = '';
+          return;
+        }
         cardsIframe = findChapterFrame();
-        if (!cardsIframe) await sleep(0.5);
+        if (!cardsIframe) await sleepCancelable(0.5, activeCtrl, () => PAUSED || GUARD_PAUSED);
       }
+    }
+    if (!isCtrlAlive() || PAUSED || GUARD_PAUSED) {
+      if (PAUSED || GUARD_PAUSED) lastIframeUrl = '';
+      return;
     }
     let cardsWin = null;
     if (cardsIframe) {

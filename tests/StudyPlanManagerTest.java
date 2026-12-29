@@ -312,6 +312,30 @@ public class StudyPlanManagerTest {
                         && mPlan.getReturnType() == StudyPlanManager.class
                         && mSavePlan.getReturnType() == void.class);
 
+        // 13. P09/P12：CUSTOM 模式章节级已完成断点持久化、去重与复位
+        List<ChaoxingModels.Chapter> bpChs = Arrays.asList(
+                makeChapter("1001", "章节1", false, false),
+                makeChapter("1002", "章节2", false, false)
+        );
+        StudyPlanManager bp = new StudyPlanManager();
+        bp.toggleChapterSelect(c2, "1001", bpChs);
+        bp.toggleChapterSelect(c2, "1002", bpChs);
+        check("markChapterCompleted adds 1001", bp.markChapterCompleted(c2.key(), "1001"));
+        check("markChapterCompleted deduplicates 1001", !bp.markChapterCompleted(c2.key(), "1001"));
+        StudyPlanManager bpRestored = StudyPlanManager.fromJson(bp.toJson());
+        StudyPlanManager.CourseSelection bpSel = bpRestored.get(c2.key());
+        check("completedChapterIds round-trip preserved",
+                bpSel != null && Arrays.asList("1001").equals(bpSel.completedChapterIds));
+        // 重新勾选已完成章节时允许再次学习（移除 completed 标记）
+        bpRestored.toggleChapterSelect(c2, "1001", bpChs); // 取消勾选
+        bpRestored.toggleChapterSelect(c2, "1001", bpChs); // 重新勾选
+        check("re-selecting chapter clears its completed mark",
+                !bpRestored.get(c2.key()).completedChapterIdSet().contains("1001"));
+        bpRestored.markChapterCompleted(c2.key(), "1002");
+        bpRestored.resetAllProgress();
+        check("resetAllProgress clears cursor and all completedChapterIds",
+                bpRestored.currentIndex() == 0 && bpRestored.get(c2.key()).completedChapterIds.isEmpty());
+
         System.out.println("RESULT passed=" + passed + " failed=" + failed);
         if (failed > 0) System.exit(1);
     }

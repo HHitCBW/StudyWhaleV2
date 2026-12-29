@@ -445,6 +445,7 @@ function loadUserscriptForTest(userscriptPath, options = {}) {
     collectLogicalTextSlots, findUEInstancesInContainer, workTask, tryPopupQuiz,
     topLevelQuiz, homeworkTask, newChapterLoop, startWatch,
     videoTask, audioTask, chapterLoop, togglePause, decodeFont,
+    waitElementLoaded, waitIframeLoaded,
     computeQuizFingerprint, filterOuterElements,
     getSubmitPolicyAudit: () => SUBMIT_POLICY_AUDIT.slice(),
     clearSubmitPolicyAudit: () => { SUBMIT_POLICY_AUDIT.length = 0; },

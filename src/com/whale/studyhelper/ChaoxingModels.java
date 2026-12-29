@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
@@ -292,6 +293,11 @@ final class ChaoxingModels {
      * 使用原生 HttpURLConnection 携带 Cookie 拉取 studentcourse HTML 并解析章节（支持 gzip 与可信重定向）。
      */
     static ChapterParseResult fetchChaptersNative(Course c, String cookie, String userAgent) {
+        return fetchChaptersNative(c, cookie, userAgent, null);
+    }
+
+    static ChapterParseResult fetchChaptersNative(Course c, String cookie, String userAgent,
+                                                  AtomicReference<HttpURLConnection> activeConn) {
         ChapterParseResult res = new ChapterParseResult();
         if (c == null || isBlank(c.courseId) || isBlank(c.clazzId)) {
             res.error = "课程参数缺失";
@@ -302,16 +308,22 @@ final class ChaoxingModels {
                 + "&clazzid=" + urlEnc(c.clazzId)
                 + "&cpi=" + urlEnc(c.cpi)
                 + "&ut=s";
-        return fetchChaptersInternal(url, cookie, userAgent, true);
+        return fetchChaptersWithCheck(url, cookie, userAgent, CHAOXING_TRUST_CHECK, activeConn);
     }
 
     /** 包内可见：供原生拉取与本地 HttpServer 单测共用；生产入口固定传入 enforceTrustedHost=true。 */
     static ChapterParseResult fetchChaptersInternal(String url, String cookie, String userAgent, boolean enforceTrustedHost) {
-        return fetchChaptersWithCheck(url, cookie, userAgent, enforceTrustedHost ? CHAOXING_TRUST_CHECK : null);
+        return fetchChaptersWithCheck(url, cookie, userAgent, enforceTrustedHost ? CHAOXING_TRUST_CHECK : null, null);
     }
 
     /** 包内可见：允许单测注入本地白名单策略以验证外部重定向拦截。 */
     static ChapterParseResult fetchChaptersWithCheck(String url, String cookie, String userAgent, TrustUrlCheck trustCheck) {
+        return fetchChaptersWithCheck(url, cookie, userAgent, trustCheck, null);
+    }
+
+    static ChapterParseResult fetchChaptersWithCheck(String url, String cookie, String userAgent,
+                                                     TrustUrlCheck trustCheck,
+                                                     AtomicReference<HttpURLConnection> activeConn) {
         ChapterParseResult res = new ChapterParseResult();
         if (isBlank(url)) {
             res.error = "目标地址为空";
@@ -326,8 +338,13 @@ final class ChaoxingModels {
         while (true) {
             HttpURLConnection conn = null;
             try {
+                if (Thread.currentThread().isInterrupted()) {
+                    res.error = "cancelled";
+                    return res;
+                }
                 URL u = new URL(url);
                 conn = (HttpURLConnection) u.openConnection();
+                if (activeConn != null) activeConn.set(conn);
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(FETCH_CONNECT_TIMEOUT_MS);
                 conn.setReadTimeout(FETCH_READ_TIMEOUT_MS);
@@ -344,6 +361,7 @@ final class ChaoxingModels {
                 int code = conn.getResponseCode();
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     String location = conn.getHeaderField("Location");
+                    if (activeConn != null) activeConn.compareAndSet(conn, null);
                     conn.disconnect();
                     conn = null;
                     if (location == null || location.trim().isEmpty()) {
@@ -401,6 +419,7 @@ final class ChaoxingModels {
                 res.error = msg;
                 return res;
             } finally {
+                if (activeConn != null && conn != null) activeConn.compareAndSet(conn, null);
                 if (conn != null) conn.disconnect();
             }
         }

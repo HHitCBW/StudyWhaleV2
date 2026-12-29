@@ -561,6 +561,56 @@ function createTiMuChoice(doc, { title, type = '0', options = ['选项1', '选�
     check('T17b AUD-E08: native __native__ placeholder key rotation with new configVersion resets AI cooldown', checked === 1);
   }
 
+  // T18 (P02): waitElementLoaded 与 waitIframeLoaded 在 ctrl.dispose() 时立即中止 reject，不残留轮询定时器
+  {
+    const { api, win } = loadUserscriptForTest(USERSCRIPT_PATH, {
+      initialConfig: { autoVideo: true }
+    });
+    const ctrl = api.startWatch();
+    const pendingEl = api.waitElementLoaded(win, '#never_exists_elem', 60000, ctrl);
+    const dummyIframe = new MockElement('iframe', {}, win.document);
+    dummyIframe.contentDocument = { readyState: 'loading' };
+    const pendingFrame = api.waitIframeLoaded(dummyIframe, 60000, ctrl);
+    ctrl.dispose();
+    let elErr = '';
+    let frameErr = '';
+    try { await pendingEl; } catch (e) { elErr = e.message; }
+    try { await pendingFrame; } catch (e) { frameErr = e.message; }
+    check('T18 P02: waitElementLoaded & waitIframeLoaded abort immediately on ctrl.dispose()',
+      elErr === 'controller_disposed' && frameErr === 'controller_disposed');
+  }
+
+  // T19 (P01): workTask 逐题循环中途暂停立即停止并重置为 idle，不继续答题也不提交
+  {
+    let aiCount = 0;
+    const { api, win } = loadUserscriptForTest(USERSCRIPT_PATH, {
+      initialConfig: { aiEnabled: true, aiKey: 'k', autoWork: true, autoSubmit: true, minAccuracy: 0.6 },
+      onXhr: makeAiResponder(() => {
+        aiCount++;
+        // 第 1 题返回后立即触发暂停，第 2 题不应发起 AI 请求
+        if (aiCount === 1) api.togglePause();
+        return { answer: 'A', confidence: 0.95 };
+      })
+    });
+    const outerFrame = new MockElement('iframe', {}, win.document);
+    const outerWin = createMockWindow('https://mooc1.chaoxing.com/ananas/modules/work/index.html');
+    const innerFrame = new MockElement('iframe', {}, outerWin.document);
+    const innerWin = createMockWindow('https://mooc1.chaoxing.com/work/doHomeWorkNew');
+    innerWin.document.body.appendChild(createTiMuChoice(innerWin.document, { title: '暂停中断测试题1', name: 'p1' }));
+    innerWin.document.body.appendChild(createTiMuChoice(innerWin.document, { title: '暂停中断测试题2', name: 'p2' }));
+    let submitCalls = 0;
+    innerWin.btnBlueSubmit = () => { submitCalls++; };
+    innerFrame.contentWindow = innerWin;
+    innerFrame.contentDocument = innerWin.document;
+    outerWin.document.body.appendChild(innerFrame);
+    outerFrame.contentWindow = outerWin;
+    outerFrame.contentDocument = outerWin.document;
+
+    await api.workTask(outerFrame);
+    check('T19 P01: pausing mid-workTask stops remaining questions, skips submit, and resets state to idle',
+      aiCount === 1 && submitCalls === 0 && innerWin.__cxWorkState === 'idle');
+  }
+
   console.log(`RESULT passed=${passed} failed=${failed}`);
   if (failed > 0) process.exit(1);
 })();

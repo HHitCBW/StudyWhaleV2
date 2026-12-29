@@ -29,9 +29,11 @@ import android.view.Gravity;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -52,10 +54,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 后台刷课服务：用 1% 透明的悬浮 WebView 跑学习通网页 + 内嵌刷课脚本。
@@ -86,6 +90,8 @@ public class StudyWebService extends Service {
     private static final String K_STUDY_PLAN_MODE = "study_plan_mode";
     private static final long ALERT_COOLDOWN_MS = 15_000L;
     private static final long[] UNLOCK_BACKOFF_MS = new long[]{3000L, 6000L, 12000L};
+    private static final long[] PAGE_ERROR_BACKOFF_MS = new long[]{4000L, 8000L, 16000L};
+    private static final int MAX_RENDER_CRASH_RECOVERIES = 3;
 
     private static volatile StudyWebService INSTANCE;
 
@@ -129,13 +135,22 @@ public class StudyWebService extends Service {
     private boolean deferredStartPlan = false;
     private boolean deferredOpenCurrentChapter = false;
     private boolean deferredUnlockRefresh = false;
+    private boolean deferredPageRetry = false;
     private String deferredUrl = "";
     private String deferredCourse = "";
     private String deferredChapter = "";
 
+    /** 主框架页面加载失败重试与 WebView 渲染进程崩溃恢复状态（仅主线程读写）。 */
+    private boolean mainFrameLoadFailed = false;
+    private int pageErrorRetryCount = 0;
+    private Runnable pendingPageRetryRunnable = null;
+    private int renderCrashRecoverCount = 0;
+    private Runnable pendingWebViewRecreateRunnable = null;
+
     /** 原生学习计划调度器与后台单线程执行器。 */
     private ExecutorService planExecutor;
     private ExecutorService storageExecutor;
+    private final AtomicReference<HttpURLConnection> activePlanConn = new AtomicReference<HttpURLConnection>();
     private QuizCacheStore quizCacheStore;
     private ReviewQueueStore reviewQueueStore;
     private final AtomicLong planGeneration = new AtomicLong(0L);
@@ -368,13 +383,20 @@ public class StudyWebService extends Service {
         StudyState.guardPauseReason = "";
         watchdog.reset();
         softReloadInProgress = false;
+        mainFrameLoadFailed = false;
+        pageErrorRetryCount = 0;
+        renderCrashRecoverCount = 0;
+        cancelPendingPageRetry();
     }
 
     private void stopPlanModeInternal() {
         planModeActive = false;
         Prefs.sp(this).edit().putBoolean(K_STUDY_PLAN_MODE, false).apply();
         planGeneration.incrementAndGet();
+        abortActivePlanConnection();
         cancelPendingUnlockRefresh();
+        cancelPendingPageRetry();
+        pageErrorRetryCount = 0;
         deferredStartPlan = false;
         deferredOpenCurrentChapter = false;
         activeSelection = null;
@@ -538,6 +560,13 @@ public class StudyWebService extends Service {
             executeUnlockRefresh(planGeneration.get());
             return true;
         }
+        if (deferredPageRetry) {
+            deferredPageRetry = false;
+            if (!StudyState.currentUrl.isEmpty()) {
+                startStudyUrl(StudyState.currentUrl, StudyState.courseTitle, StudyState.chapterTitle, true);
+                return true;
+            }
+        }
         return false;
     }
 
@@ -700,7 +729,7 @@ public class StudyWebService extends Service {
                         return;
                     }
                     final ChaoxingModels.ChapterParseResult res =
-                            ChaoxingModels.fetchChaptersNative(course, cookie, DESKTOP_UA);
+                            ChaoxingModels.fetchChaptersNative(course, cookie, DESKTOP_UA, activePlanConn);
                     postToMain(new Runnable() {
                         @Override
                         public void run() {
@@ -744,6 +773,18 @@ public class StudyWebService extends Service {
         currentCourseCatalog = new ArrayList<ChaoxingModels.Chapter>(res.chapters);
         List<ChaoxingModels.Chapter> targets = ChaoxingModels.resolveTargetChapters(
                 res.chapters, sel.selectionMode, sel.selectedChapterIdSet());
+        if (StudyPlanManager.MODE_CUSTOM.equals(sel.selectionMode)) {
+            Set<String> doneIds = sel.completedChapterIdSet();
+            if (!doneIds.isEmpty()) {
+                List<ChaoxingModels.Chapter> remaining = new ArrayList<ChaoxingModels.Chapter>(targets.size());
+                for (ChaoxingModels.Chapter ch : targets) {
+                    if (ch != null && !doneIds.contains(ch.id)) {
+                        remaining.add(ch);
+                    }
+                }
+                targets = remaining;
+            }
+        }
         if (targets.isEmpty()) {
             StudyState.log("课程「" + sel.title + "」当前无待学章节，自动切换下一门");
             advanceToNextCourseOrFinish();
@@ -810,7 +851,7 @@ public class StudyWebService extends Service {
                         return;
                     }
                     final CardsEnc.FetchResult r = CardsEnc.fetch(
-                            course.courseId, course.clazzId, ch.id, course.cpi, cookie, DESKTOP_UA);
+                            course.courseId, course.clazzId, ch.id, course.cpi, cookie, DESKTOP_UA, activePlanConn);
                     final boolean cardsNeedLogin = CardsEnc.looksLikeLogin(r.finalUrl, r.body);
                     final String freshEnc = r.ok ? CardsEnc.extractEnc(r.body) : "";
                     final String studyUrl = !freshEnc.isEmpty()
@@ -859,6 +900,9 @@ public class StudyWebService extends Service {
         }
         String chName = StudyState.chapterTitle.isEmpty() ? effectiveId : StudyState.chapterTitle;
         StudyState.log("章节已完成：" + chName + (reason.isEmpty() ? "" : "（" + reason + "）"));
+        if (!effectiveId.isEmpty() && activePlan.markChapterCompleted(activeSelection.courseKey, effectiveId)) {
+            Prefs.saveStudyPlan(this, activePlan);
+        }
         advanceChapterOrCourseAfterFinish(effectiveId);
     }
 
@@ -988,7 +1032,7 @@ public class StudyWebService extends Service {
                         return;
                     }
                     final ChaoxingModels.ChapterParseResult res =
-                            ChaoxingModels.fetchChaptersNative(course, cookie, DESKTOP_UA);
+                            ChaoxingModels.fetchChaptersNative(course, cookie, DESKTOP_UA, activePlanConn);
                     postToMain(new Runnable() {
                         @Override
                         public void run() {
@@ -1063,7 +1107,7 @@ public class StudyWebService extends Service {
             return;
         }
         flushFishLog(System.currentTimeMillis());
-        activePlan.resetCursor();
+        activePlan.resetAllProgress();
         Prefs.saveStudyPlan(this, activePlan);
         StudyState.queueProgress = "";
         StudyState.currentCourseKey = "";
@@ -1197,6 +1241,159 @@ public class StudyWebService extends Service {
         updateNotification(true);
     }
 
+    private void cancelPendingPageRetry() {
+        if (mainHandler != null && pendingPageRetryRunnable != null) {
+            mainHandler.removeCallbacks(pendingPageRetryRunnable);
+        }
+        pendingPageRetryRunnable = null;
+        deferredPageRetry = false;
+    }
+
+    private void abortActivePlanConnection() {
+        final HttpURLConnection conn = activePlanConn.getAndSet(null);
+        if (conn == null) return;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
+        }, "whale-plan-abort");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void handleMainFrameLoadFailure(String reason) {
+        if (destroyed) return;
+        mainFrameLoadFailed = true;
+        StudyState.lastError = reason == null ? "页面加载失败" : reason;
+        StudyState.log(StudyState.lastError);
+
+        if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+            deferredPageRetry = true;
+            StudyState.status = StudyState.guardPauseReason;
+            updateNotification(true);
+            return;
+        }
+        if (pendingPageRetryRunnable != null) {
+            return;
+        }
+        if (pageErrorRetryCount < PAGE_ERROR_BACKOFF_MS.length && !StudyState.currentUrl.isEmpty()) {
+            long delayMs = PAGE_ERROR_BACKOFF_MS[pageErrorRetryCount];
+            pageErrorRetryCount++;
+            final int attemptNo = pageErrorRetryCount;
+            final String retryUrl = StudyState.currentUrl;
+            final String retryCourse = StudyState.courseTitle;
+            final String retryChapter = StudyState.chapterTitle;
+            StudyState.status = "页面加载失败，" + (delayMs / 1000L) + " 秒后重试（第 "
+                    + attemptNo + "/" + PAGE_ERROR_BACKOFF_MS.length + " 次）…";
+            StudyState.log("页面加载异常，" + (delayMs / 1000L) + " 秒后自动重载（第 "
+                    + attemptNo + "/" + PAGE_ERROR_BACKOFF_MS.length + " 次）");
+            updateNotification(true);
+            pendingPageRetryRunnable = new Runnable() {
+                @Override
+                public void run() {
+                    pendingPageRetryRunnable = null;
+                    if (destroyed || !retryUrl.equals(StudyState.currentUrl)) return;
+                    if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                        pageErrorRetryCount = Math.max(0, pageErrorRetryCount - 1);
+                        deferredPageRetry = true;
+                        StudyState.status = StudyState.guardPauseReason;
+                        updateNotification(true);
+                        return;
+                    }
+                    startStudyUrl(retryUrl, retryCourse, retryChapter, true);
+                }
+            };
+            if (mainHandler != null) {
+                mainHandler.postDelayed(pendingPageRetryRunnable, delayMs);
+            }
+            return;
+        }
+
+        // 连续多次加载失败：告警；计划模式下自动跳过当前章节继续后续任务，避免队列永久卡死
+        postAlertNotification("章节页面连续加载失败",
+                StudyState.lastError + (planModeActive ? "，已自动跳过当前章节继续后续计划" : "，请检查网络连接"),
+                false, false);
+        if (planModeActive && activeSelection != null) {
+            pageErrorRetryCount = 0;
+            StudyState.log("连续 " + PAGE_ERROR_BACKOFF_MS.length + " 次页面加载失败，跳过当前章节继续后续计划");
+            advanceChapterOrCourseAfterFinish(StudyState.currentChapterId);
+        } else {
+            StudyState.status = "页面加载失败，请检查网络";
+            updateNotification(true);
+        }
+    }
+
+    private boolean handleRenderProcessGone(WebView crashedView, RenderProcessGoneDetail detail) {
+        boolean didCrash = detail != null && detail.didCrash();
+        String kind = didCrash ? "渲染进程崩溃" : "渲染进程被系统回收";
+        StudyState.lastError = "后台 WebView " + kind;
+        StudyState.log(StudyState.lastError + "，正在安全重建…");
+
+        rotateBridgeSession();
+        cancelPendingPageRetry();
+        if (mainHandler != null && pendingWebViewRecreateRunnable != null) {
+            mainHandler.removeCallbacks(pendingWebViewRecreateRunnable);
+            pendingWebViewRecreateRunnable = null;
+        }
+
+        WebView dying = crashedView != null ? crashedView : webView;
+        if (dying == webView) {
+            webView = null;
+        }
+        if (dying != null) {
+            if (windowManager != null) {
+                try { windowManager.removeViewImmediate(dying); } catch (Throwable ignored) {}
+            }
+            try { dying.destroy(); } catch (Throwable ignored) {}
+        }
+
+        if (destroyed) return true;
+        renderCrashRecoverCount++;
+        if (renderCrashRecoverCount > MAX_RENDER_CRASH_RECOVERIES) {
+            StudyState.status = "WebView 连续崩溃，服务已停止";
+            StudyState.log("WebView 连续崩溃超过 " + MAX_RENDER_CRASH_RECOVERIES + " 次，停止服务防止死循环");
+            postAlertNotification("后台 WebView 连续崩溃",
+                    "请重新打开 App 启动刷课或检查系统 WebView 状态", false, false);
+            stoppedByUser = true;
+            stopSelf();
+            return true;
+        }
+
+        StudyState.status = "WebView " + kind + "，正在自动恢复（第 "
+                + renderCrashRecoverCount + "/" + MAX_RENDER_CRASH_RECOVERIES + " 次）…";
+        updateNotification(true);
+        pendingWebViewRecreateRunnable = new Runnable() {
+            @Override
+            public void run() {
+                pendingWebViewRecreateRunnable = null;
+                if (destroyed) return;
+                if (!ensureWebView()) {
+                    StudyState.log("WebView 重建失败，停止后台服务");
+                    postAlertNotification("后台 WebView 重建失败", StudyState.lastError, false, false);
+                    stoppedByUser = true;
+                    stopSelf();
+                    return;
+                }
+                if (GuardPolicy.shouldBlockNetwork(currentGuardDecision)) {
+                    deferredPageRetry = !StudyState.currentUrl.isEmpty();
+                    StudyState.status = StudyState.guardPauseReason;
+                    updateNotification(true);
+                    return;
+                }
+                if (!StudyState.currentUrl.isEmpty()) {
+                    startStudyUrl(StudyState.currentUrl, StudyState.courseTitle, StudyState.chapterTitle, true);
+                } else if (planModeActive) {
+                    startPlanFromCurrent();
+                }
+            }
+        };
+        if (mainHandler != null) {
+            mainHandler.postDelayed(pendingWebViewRecreateRunnable, 1500L);
+        }
+        return true;
+    }
+
     private void postToMain(Runnable r) {
         final Handler mh = mainHandler;
         if (mh != null && !destroyed) {
@@ -1261,6 +1458,7 @@ public class StudyWebService extends Service {
                 @Override
                 public void onPageStarted(WebView view, String url, Bitmap favicon) {
                     super.onPageStarted(view, url, favicon);
+                    mainFrameLoadFailed = false;
                     // 页面开始导航立即作废旧页令牌并取消旧页在途 XHR（防切页加载期串台）
                     rotateBridgeSession();
                     String pageKey = stripFragment(url);
@@ -1279,7 +1477,10 @@ public class StudyWebService extends Service {
                     super.onPageFinished(view, url);
                     softReloadInProgress = false;
                     try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
-                    if (url == null) return;
+                    if (url == null || mainFrameLoadFailed) return;
+                    pageErrorRetryCount = 0;
+                    renderCrashRecoverCount = 0;
+                    cancelPendingPageRetry();
                     if (isLoginUrl(url)) {
                         handleNeedLogin();
                         return;
@@ -1304,9 +1505,26 @@ public class StudyWebService extends Service {
                 public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                     super.onReceivedError(view, request, error);
                     if (request != null && request.isForMainFrame()) {
-                        StudyState.lastError = "页面加载失败：" + error.getDescription();
-                        StudyState.log(StudyState.lastError);
+                        CharSequence desc = error == null ? null : error.getDescription();
+                        handleMainFrameLoadFailure("页面加载失败：" + (desc == null ? "未知网络错误" : desc));
                     }
+                }
+
+                @Override
+                public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                                WebResourceResponse errorResponse) {
+                    super.onReceivedHttpError(view, request, errorResponse);
+                    if (request != null && request.isForMainFrame() && errorResponse != null) {
+                        int code = errorResponse.getStatusCode();
+                        if (code >= 500 || code == 408 || code == 429) {
+                            handleMainFrameLoadFailure("页面返回 HTTP " + code);
+                        }
+                    }
+                }
+
+                @Override
+                public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                    return handleRenderProcessGone(view, detail);
                 }
             });
             w.setWebChromeClient(new WebChromeClient());
@@ -1361,7 +1579,9 @@ public class StudyWebService extends Service {
         if (needLoginHandled || destroyed) return;
         needLoginHandled = true;
         planGeneration.incrementAndGet();
+        abortActivePlanConnection();
         cancelPendingUnlockRefresh();
+        cancelPendingPageRetry();
         StudyState.needLogin = true;
         StudyState.lastError = "学习通登录已失效，请回 App 重新扫码登录";
         StudyState.status = "登录已失效";
@@ -1492,6 +1712,9 @@ public class StudyWebService extends Service {
         StudyState.scriptInjectedAt = 0;
         if (!isSoftReload) {
             softReloadInProgress = false;
+            mainFrameLoadFailed = false;
+            pageErrorRetryCount = 0;
+            cancelPendingPageRetry();
             watchdog.onPageChanged();
             StudyState.captchaAlert = false;
             StudyState.captchaDetail = "";
@@ -1680,7 +1903,13 @@ public class StudyWebService extends Service {
             return;
         }
         planGeneration.incrementAndGet();
+        abortActivePlanConnection();
         cancelPendingUnlockRefresh();
+        cancelPendingPageRetry();
+        if (mainHandler != null && pendingWebViewRecreateRunnable != null) {
+            mainHandler.removeCallbacks(pendingWebViewRecreateRunnable);
+            pendingWebViewRecreateRunnable = null;
+        }
         if (planExecutor != null) {
             try { planExecutor.shutdownNow(); } catch (Throwable ignored) {}
             planExecutor = null;

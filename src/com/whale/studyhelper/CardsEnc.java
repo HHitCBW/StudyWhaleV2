@@ -6,6 +6,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
@@ -111,16 +112,30 @@ final class CardsEnc {
      */
     static FetchResult fetch(String courseId, String clazzId, String knowledgeId, String cpi,
                              String cookie, String userAgent) {
-        return fetchUrl(buildCardsUrl(courseId, clazzId, knowledgeId, cpi), cookie, userAgent);
+        return fetchUrl(buildCardsUrl(courseId, clazzId, knowledgeId, cpi), cookie, userAgent, null);
+    }
+
+    static FetchResult fetch(String courseId, String clazzId, String knowledgeId, String cpi,
+                             String cookie, String userAgent, AtomicReference<HttpURLConnection> activeConn) {
+        return fetchUrl(buildCardsUrl(courseId, clazzId, knowledgeId, cpi), cookie, userAgent, activeConn);
     }
 
     static FetchResult fetchUrl(String url, String cookie, String userAgent) {
+        return fetchUrl(url, cookie, userAgent, null);
+    }
+
+    static FetchResult fetchUrl(String url, String cookie, String userAgent,
+                                AtomicReference<HttpURLConnection> activeConn) {
         HttpURLConnection conn = null;
         int code = 0;
         String finalUrl = "";
         try {
             URL u = new URL(url);
             conn = (HttpURLConnection) u.openConnection();
+            if (activeConn != null) activeConn.set(conn);
+            if (Thread.currentThread().isInterrupted()) {
+                return new FetchResult(false, 0, "", "", "cancelled");
+            }
             conn.setInstanceFollowRedirects(true);
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(12000);
@@ -156,6 +171,7 @@ final class CardsEnc {
             }
             return new FetchResult(false, code, finalUrl, "", msg);
         } finally {
+            if (activeConn != null && conn != null) activeConn.compareAndSet(conn, null);
             if (conn != null) conn.disconnect();
         }
     }

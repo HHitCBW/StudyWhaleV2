@@ -41,10 +41,15 @@ final class StudyPlanManager {
         String entryHref = "";
         String selectionMode = MODE_ALL_PENDING;
         List<String> selectedChapterIds = new ArrayList<String>();
+        List<String> completedChapterIds = new ArrayList<String>();
         boolean sequentialUnlock = false;
 
         Set<String> selectedChapterIdSet() {
             return Collections.unmodifiableSet(new LinkedHashSet<String>(selectedChapterIds));
+        }
+
+        Set<String> completedChapterIdSet() {
+            return Collections.unmodifiableSet(new LinkedHashSet<String>(completedChapterIds));
         }
     }
 
@@ -104,6 +109,31 @@ final class StudyPlanManager {
         currentIndex = 0;
     }
 
+    /** 重置计划游标并清空所有课程的已完成章节断点（用于整套计划跑完后的复位）。 */
+    void resetAllProgress() {
+        currentIndex = 0;
+        for (CourseSelection sel : items) {
+            sel.completedChapterIds.clear();
+        }
+    }
+
+    /** 记录某课程下已完成的章节 ID（用于 CUSTOM 模式异常重启后的断点去重）。 */
+    boolean markChapterCompleted(String courseKey, String chapterId) {
+        if (isBlank(courseKey) || isBlank(chapterId)) {
+            return false;
+        }
+        CourseSelection sel = get(courseKey);
+        if (sel == null) {
+            return false;
+        }
+        String cid = chapterId.trim();
+        if (sel.completedChapterIds.contains(cid)) {
+            return false;
+        }
+        sel.completedChapterIds.add(cid);
+        return true;
+    }
+
     void clearAll() {
         items.clear();
         currentIndex = 0;
@@ -154,6 +184,7 @@ final class StudyPlanManager {
             return false;
         }
         sel.selectedChapterIds.add(cid);
+        sel.completedChapterIds.remove(cid);
         reorderByCatalog(sel.selectedChapterIds, allChapters);
         return true;
     }
@@ -296,6 +327,9 @@ final class StudyPlanManager {
             obj.put("selectedChapterIds", MODE_CUSTOM.equals(sel.selectionMode)
                     ? new ArrayList<String>(sel.selectedChapterIds)
                     : Collections.<String>emptyList());
+            if (!sel.completedChapterIds.isEmpty()) {
+                obj.put("completedChapterIds", new ArrayList<String>(sel.completedChapterIds));
+            }
             obj.put("sequentialUnlock", Boolean.valueOf(sel.sequentialUnlock));
             arr.add(obj);
         }
@@ -353,6 +387,19 @@ final class StudyPlanManager {
                         continue;
                     }
                     sel.selectedChapterIds.addAll(dedupIds);
+                }
+
+                Set<String> dedupCompleted = new LinkedHashSet<String>();
+                for (Object idObj : MiniJson.asList(m, "completedChapterIds")) {
+                    if (idObj instanceof String) {
+                        String id = ((String) idObj).trim();
+                        if (!id.isEmpty()) {
+                            dedupCompleted.add(id);
+                        }
+                    }
+                }
+                if (!dedupCompleted.isEmpty()) {
+                    sel.completedChapterIds.addAll(dedupCompleted);
                 }
 
                 seenKeys.add(courseKey);
