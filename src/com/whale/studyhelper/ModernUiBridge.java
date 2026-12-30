@@ -1,6 +1,7 @@
 package com.whale.studyhelper;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.os.PowerManager;
 import android.provider.Settings;
 
@@ -239,12 +240,27 @@ final class ModernUiBridge {
                         host.onToast("安全限制：API 接口地址必须为有效的 https:// 地址");
                         return;
                     }
-                    Prefs.sp(ctx).edit().putString(Prefs.K_API_BASE, base).apply();
                 }
-                if (!model.isEmpty()) Prefs.sp(ctx).edit().putString(Prefs.K_API_MODEL, model).apply();
+                SharedPreferences.Editor ed = Prefs.sp(ctx).edit();
+                boolean resetDefault = false;
+                if (!base.isEmpty()) {
+                    ed.putString(Prefs.K_API_BASE, base);
+                } else if (j.has("base")) {
+                    ed.remove(Prefs.K_API_BASE);
+                    resetDefault = true;
+                }
+                if (!model.isEmpty()) {
+                    ed.putString(Prefs.K_API_MODEL, model);
+                } else if (j.has("model")) {
+                    ed.remove(Prefs.K_API_MODEL);
+                    resetDefault = true;
+                }
+                ed.apply();
                 if (!key.isEmpty()) {
                     boolean ok = Prefs.saveApiKey(ctx, key);
                     host.onToast(ok ? "AI 答题源与加密 Key 已保存" : "Key 加密保存失败");
+                } else if (resetDefault) {
+                    host.onToast("留空项已恢复默认预设");
                 } else {
                     host.onToast("AI 接口地址与模型已保存");
                 }

@@ -3332,11 +3332,16 @@ function saveApiConfig() {
     document.getElementById('inApiBase').focus();
     return;
   }
+  const baseEl = document.getElementById('inApiBase');
+  const modelEl = document.getElementById('inApiModel');
   const payload = {
-    base: document.getElementById('inApiBase').value.trim(),
-    model: document.getElementById('inApiModel').value.trim(),
+    base: baseEl.value.trim(),
+    model: modelEl.value.trim(),
     key: document.getElementById('inApiKey').value.trim()
   };
+  if (document.activeElement === baseEl || document.activeElement === modelEl) {
+    document.activeElement.blur();
+  }
   document.getElementById('inApiKey').value = '';
   document.getElementById('inApiKey').type = 'password';
   document.getElementById('btnToggleKey').textContent = '显示';

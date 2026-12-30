@@ -345,7 +345,10 @@ public final class Prefs {
 
     public static String apiBase(Context c) {
         String v = sp(c).getString(K_API_BASE, "https://api.deepseek.com/v1");
-        return v == null ? "" : v.trim();
+        if (v == null || v.trim().isEmpty()) {
+            return "https://api.deepseek.com/v1";
+        }
+        return v.trim();
     }
 
     /** 读取 API Key（解密）；若发现旧版明文则先加密迁移再删除明文。 */

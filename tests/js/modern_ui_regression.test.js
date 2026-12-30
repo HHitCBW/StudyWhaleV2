@@ -94,5 +94,12 @@ check('#09 overlay banner states required and hero button adapts to login/course
   && combinedScript.includes('登录学习通（扫码）')
   && combinedScript.includes('请先在下方选择课程或章节'));
 
+// #10 主 AI 源清空地址或模型后保存，应清除自定义键并恢复默认预设
+const bridgeJava = fs.readFileSync(path.resolve(__dirname, '../../src/com/whale/studyhelper/ModernUiBridge.java'), 'utf8');
+check('#10 primary AI save resets empty base/model back to default preset',
+  bridgeJava.includes('ed.remove(Prefs.K_API_BASE);')
+  && bridgeJava.includes('ed.remove(Prefs.K_API_MODEL);')
+  && combinedScript.includes('document.activeElement.blur();'));
+
 console.log(`RESULT passed=${passed} failed=${failed}`);
 if (failed > 0) process.exit(1);
