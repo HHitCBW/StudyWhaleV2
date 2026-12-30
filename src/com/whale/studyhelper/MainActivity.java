@@ -520,6 +520,7 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
                 if (c != null && !c.trim().isEmpty()) return c;
             }
             String[] fallbacks = {
+                    "https://mooc1-api.chaoxing.com/",
                     "https://mooc2-ans.chaoxing.com/",
                     "https://mooc1.chaoxing.com/",
                     "https://chaoxing.com/"
@@ -1522,67 +1523,60 @@ public class MainActivity extends Activity implements ModernUiBridge.Host {
             return;
         }
         if (destroyed || bgExecutor == null || bgExecutor.isShutdown()) return;
+        final long reqEpoch = accountEpoch;
+        final String primaryUrl = ChaoxingModels.DDL_ENDPOINTS[0];
+        final String ck = readChaoxingCookie(primaryUrl);
+        if (ck == null || ck.trim().isEmpty()) {
+            StudyState.ddlStatus = "error";
+            StudyState.ddlError = "未获取到登录凭据，请重新登录后再试";
+            syncModernShell();
+            return;
+        }
         StudyState.ddlStatus = "loading";
         StudyState.ddlError = "";
         syncModernShell();
         bgExecutor.execute(new Runnable() {
             @Override public void run() {
-                java.net.HttpURLConnection conn = null;
+                final ChaoxingModels.DdlParseResult fetched;
+                ChaoxingModels.DdlParseResult tmp;
                 try {
-                    String url = "https://mooc2-ans.chaoxing.com/mooc2-ans/work/stu/work?status=0";
-                    String ck = readChaoxingCookie(url);
-                    if (ck == null || ck.trim().isEmpty()) {
-                        StudyState.ddlStatus = "error";
-                        StudyState.ddlError = "未获取到登录凭据，请重新登录后再试";
-                    } else {
-                        conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-                        conn.setRequestMethod("GET");
-                        conn.setConnectTimeout(8000);
-                        conn.setReadTimeout(10000);
-                        conn.setInstanceFollowRedirects(false);
-                        conn.setRequestProperty("User-Agent", StudyWebService.DESKTOP_UA);
-                        conn.setRequestProperty("Cookie", ck);
-                        int code = conn.getResponseCode();
-                        if (code >= 200 && code < 300) {
-                            java.io.BufferedReader br = new java.io.BufferedReader(
-                                    new java.io.InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
-                            StringBuilder sb = new StringBuilder();
-                            String line;
-                            while ((line = br.readLine()) != null && sb.length() < 300000) sb.append(line).append('\n');
-                            br.close();
-                            ChaoxingModels.DdlParseResult parsed = ChaoxingModels.parseDdlItems(sb.toString(), 8);
-                            org.json.JSONArray arr = new org.json.JSONArray();
-                            for (ChaoxingModels.DdlItem it : parsed.items) {
-                                org.json.JSONObject jo = new org.json.JSONObject();
-                                jo.put("title", it.title);
-                                jo.put("status", it.status);
-                                jo.put("deadline", it.deadline);
-                                arr.put(jo);
-                            }
-                            StudyState.ddlItemsJson = arr.toString();
-                            StudyState.ddlHasMore = parsed.hasMore;
-                            StudyState.ddlLastSyncAt = System.currentTimeMillis();
-                            StudyState.ddlStatus = "ok";
-                            StudyState.ddlError = "";
-                        } else {
-                            // 同步失败时保留旧列表不清空，并明确标记同步失败
-                            StudyState.ddlStatus = "error";
-                            StudyState.ddlError = (code == 302 || code == 401 || code == 403)
-                                    ? "登录态可能已过期（HTTP " + code + "）"
-                                    : "同步失败（HTTP " + code + "）";
-                        }
-                    }
+                    tmp = ChaoxingModels.fetchDdlNative(ck, StudyWebService.DESKTOP_UA);
                 } catch (Throwable t) {
-                    StudyState.ddlStatus = "error";
-                    StudyState.ddlError = "网络异常：" + t.getClass().getSimpleName();
-                } finally {
-                    if (conn != null) {
-                        try { conn.disconnect(); } catch (Throwable ignored) {}
-                    }
+                    tmp = new ChaoxingModels.DdlParseResult();
+                    tmp.error = "网络异常：" + t.getClass().getSimpleName();
                 }
+                fetched = tmp;
                 ui.post(new Runnable() {
                     @Override public void run() {
-                        if (!destroyed) syncModernShell();
+                        if (destroyed || reqEpoch != accountEpoch) return;
+                        if (fetched.error.isEmpty()) {
+                            try {
+                                org.json.JSONArray arr = new org.json.JSONArray();
+                                for (ChaoxingModels.DdlItem it : fetched.items) {
+                                    org.json.JSONObject jo = new org.json.JSONObject();
+                                    jo.put("title", it.title);
+                                    jo.put("course", it.course);
+                                    jo.put("status", it.status);
+                                    jo.put("deadline", it.deadline);
+                                    arr.put(jo);
+                                }
+                                StudyState.ddlItemsJson = arr.toString();
+                                StudyState.ddlHasMore = fetched.hasMore;
+                                StudyState.ddlLastSyncAt = System.currentTimeMillis();
+                                StudyState.ddlStatus = "ok";
+                                StudyState.ddlError = "";
+                            } catch (Throwable t) {
+                                StudyState.ddlStatus = "error";
+                                StudyState.ddlError = "解析异常：" + t.getClass().getSimpleName();
+                            }
+                        } else {
+                            // 同步失败时保留旧列表不清空，并明确标记同步失败原因（避免与前端“同步失败：”重复拼接）
+                            StudyState.ddlStatus = "error";
+                            StudyState.ddlError = "need_login".equals(fetched.error)
+                                    ? "登录态可能已过期，请重新扫码登录"
+                                    : fetched.error;
+                        }
+                        syncModernShell();
                     }
                 });
             }

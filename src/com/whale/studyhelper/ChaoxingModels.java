@@ -784,9 +784,18 @@ final class ChaoxingModels {
         return -1;
     }
 
-    /** 作业列表只读预览项（含可选截止时间）。 */
+    /** 学习通全局学生作业列表真实端点（按优先级自动降级；原 mooc2-ans/work/stu/work 已返回 404）。 */
+    static final String[] DDL_ENDPOINTS = {
+            "https://mooc1-api.chaoxing.com/work/stu-work",
+            "https://mooc1.chaoxing.com/mooc-ans/work/stu-work",
+            "https://mooc1.chaoxing.com/work/stu-work"
+    };
+    private static final int MAX_DDL_HTML_BYTES = 512 * 1024;
+
+    /** 作业列表只读预览项（含可选所属课程与截止时间/倒计时）。 */
     static final class DdlItem {
         String title = "";
+        String course = "";
         String status = "未提交";
         String deadline = "";
         long sortEpoch = Long.MAX_VALUE;
@@ -796,58 +805,266 @@ final class ChaoxingModels {
         final List<DdlItem> items = new ArrayList<DdlItem>();
         boolean hasMore = false;
         int totalDetected = 0;
+        String error = "";
     }
 
     private static final Pattern DDL_TITLE_RE = Pattern.compile(
-            "class=\"[^\"]*overHidden2[^\"]*\"[^>]*>\\s*([^<]{2,80})\\s*<");
+            "class=\"[^\"]*overHidden2[^\"]*\"[^>]*>\\s*([^<]{1,120})\\s*<");
     private static final Pattern DDL_ISO_DATE_RE = Pattern.compile(
             "(20\\d{2})[-/.年](\\d{1,2})[-/.月](\\d{1,2})日?(?:\\s+(\\d{1,2}):(\\d{2}))?");
+    private static final Pattern DDL_REMAIN_RE = Pattern.compile(
+            "剩余\\s*(?:(\\d+)\\s*天)?\\s*(?:(\\d+)\\s*(?:小时|时))?\\s*(?:(\\d+)\\s*(?:分钟|分))?");
+    private static final Pattern DDL_SCORE_RE = Pattern.compile("^\\d+(?:\\.\\d+)?\\s*分$");
+
+    private static final String[] DDL_EXCLUDED_STATUS_WORDS = {
+            "已完成", "已提交", "待批阅", "已批阅", "已批改", "已过期",
+            "已截止", "已结束", "待互评", "批阅中", "互评中", "已作答", "已交"
+    };
+    private static final String[] DDL_PENDING_STATUS_WORDS = {
+            "未提交", "未交", "待完成", "待做", "未完成", "待重做", "重做", "已退回"
+    };
+
+    private static boolean isExcludedDdlStatus(String text) {
+        if (isBlank(text)) return false;
+        String t = text.trim();
+        if (DDL_SCORE_RE.matcher(t).matches()) return true;
+        for (String w : DDL_EXCLUDED_STATUS_WORDS) {
+            if (t.contains(w)) return true;
+        }
+        return false;
+    }
+
+    private static String extractPendingDdlStatus(String text) {
+        if (isBlank(text)) return "";
+        String t = text.trim();
+        for (String w : DDL_PENDING_STATUS_WORDS) {
+            if (t.contains(w)) return w;
+        }
+        return "";
+    }
+
+    private static void extractDdlDeadline(String text, long nowEpochMs, DdlItem it) {
+        if (isBlank(text) || it == null) return;
+        Matcher dm = DDL_ISO_DATE_RE.matcher(text);
+        if (dm.find()) {
+            try {
+                int yr = Integer.parseInt(dm.group(1));
+                int mo = Integer.parseInt(dm.group(2));
+                int dy = Integer.parseInt(dm.group(3));
+                int hh = dm.group(4) != null ? Integer.parseInt(dm.group(4)) : 23;
+                int mm = dm.group(5) != null ? Integer.parseInt(dm.group(5)) : 59;
+                if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+                    it.deadline = String.format(Locale.US, "%04d-%02d-%02d %02d:%02d", yr, mo, dy, hh, mm);
+                    java.util.GregorianCalendar cal = new java.util.GregorianCalendar(yr, mo - 1, dy, hh, mm, 0);
+                    cal.set(java.util.Calendar.MILLISECOND, 0);
+                    it.sortEpoch = cal.getTimeInMillis();
+                    return;
+                }
+            } catch (Throwable ignored) {}
+        }
+        Matcher rm = DDL_REMAIN_RE.matcher(text);
+        while (rm.find()) {
+            String dStr = rm.group(1);
+            String hStr = rm.group(2);
+            String mStr = rm.group(3);
+            if (dStr == null && hStr == null && mStr == null) continue;
+            try {
+                long days = dStr != null ? Long.parseLong(dStr) : 0L;
+                long hours = hStr != null ? Long.parseLong(hStr) : 0L;
+                long mins = mStr != null ? Long.parseLong(mStr) : 0L;
+                long remainMs = (days * 86400L + hours * 3600L + mins * 60L) * 1000L;
+                StringBuilder label = new StringBuilder("剩余");
+                if (days > 0) label.append(days).append("天");
+                if (hours > 0) label.append(hours).append("小时");
+                if (mins > 0) label.append(mins).append("分钟");
+                if (label.length() > 2) {
+                    it.deadline = label.toString();
+                    it.sortEpoch = nowEpochMs + remainMs;
+                    return;
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static String extractFirstTagText(String block, String tagName) {
+        int len = block.length();
+        int open = findTagOpen(block, tagName, 0, len);
+        if (open < 0) return "";
+        int openEnd = findTagEnd(block, open + 1 + tagName.length(), len);
+        if (openEnd < 0) return "";
+        int close = findMatchingBlockEnd(block, openEnd, len, tagName);
+        if (close <= openEnd) return "";
+        return stripTagsAndCollapse(block.substring(openEnd, close));
+    }
 
     /**
      * 解析学习通未交作业列表 HTML：
-     * - 仅在附近片段中提取到明确日期（YYYY-MM-DD [HH:mm]）时才填入 deadline 并按截止时间升序排列；
-     * - 其余项 deadline 留空（前端显示“截止时间未知”）；
+     * - 兼容全局学生作业页（mooc1-api / mooc1 `work/stu-work` 的 `<li data="...">` 结构）与新版 `overHidden2` 列表结构；
+     * - 自动过滤已完成 / 已提交 / 待批阅 / 已批阅 / 已过期 / 已得分条目，仅保留未交与待重做作业；
+     * - 支持绝对截止时间（YYYY-MM-DD [HH:mm]）与相对倒计时（剩余X天X小时X分钟），统一按截止先后升序排列；
      * - 超过 maxItems 条时设置 hasMore=true，不把预览条数误当总数。
      */
     static DdlParseResult parseDdlItems(String html, int maxItems) {
+        return parseDdlItems(html, maxItems, System.currentTimeMillis());
+    }
+
+    static DdlParseResult parseDdlItems(String html, int maxItems, long nowEpochMs) {
         DdlParseResult res = new DdlParseResult();
         if (isBlank(html)) return res;
         int cap = maxItems <= 0 ? 8 : maxItems;
         List<DdlItem> all = new ArrayList<DdlItem>();
-        Matcher m = DDL_TITLE_RE.matcher(html);
-        while (m.find()) {
-            String title = stripTagsAndCollapse(m.group(1));
+        boolean sawWorkLi = false;
+
+        int pos = 0;
+        int len = html.length();
+        while (pos < len) {
+            int liStart = findTagOpen(html, "li", pos, len);
+            if (liStart < 0) break;
+            int openEnd = findTagEnd(html, liStart + 3, len);
+            if (openEnd < 0) break;
+            int close = findMatchingBlockEnd(html, openEnd, len, "li");
+            if (close < openEnd) {
+                pos = openEnd;
+                continue;
+            }
+            String attrs = html.substring(liStart + 3, openEnd - 1);
+            String block = html.substring(openEnd, close);
+            pos = close;
+
+            String dataAttr = extractAttr(attrs, "data").trim();
+            boolean hasDataAttr = !dataAttr.isEmpty() && !startsWithIgnoreCase(dataAttr, "javascript:");
+            boolean hasOverHidden = containsIgnoreCase(block, "overHidden2");
+            if (!hasDataAttr && !hasOverHidden) continue;
+            sawWorkLi = true;
+
+            String title = "";
+            Matcher tm = DDL_TITLE_RE.matcher(block);
+            if (tm.find()) {
+                title = stripTagsAndCollapse(tm.group(1));
+            }
+            if (title.isEmpty()) {
+                title = extractFirstTagText(block, "p");
+            }
             if (title.isEmpty()) continue;
+
+            // 扫描块内 span / div：提取状态与所属课程名
+            String statusFromClass = "";
+            String statusFromScan = "";
+            boolean excluded = false;
+            String courseCandidate = "";
+
+            String[] tagNames = { "span", "div", "em" };
+            for (String tag : tagNames) {
+                int tp = 0;
+                int blen = block.length();
+                while (tp < blen) {
+                    int ts = findTagOpen(block, tag, tp, blen);
+                    if (ts < 0) break;
+                    int te = findTagEnd(block, ts + 1 + tag.length(), blen);
+                    if (te < 0) break;
+                    int tc = findMatchingBlockEnd(block, te, blen, tag);
+                    if (tc < te) {
+                        tp = te;
+                        continue;
+                    }
+                    String tAttrs = block.substring(ts + 1 + tag.length(), te - 1);
+                    String tCls = extractAttr(tAttrs, "class");
+                    String txt = stripTagsAndCollapse(block.substring(te, tc));
+                    tp = tc;
+                    if (txt.isEmpty()) continue;
+
+                    boolean isStatusEl = hasClassToken(tCls, "status") || containsIgnoreCase(tCls, "status");
+                    if (isStatusEl) {
+                        if (isExcludedDdlStatus(txt)) {
+                            excluded = true;
+                            break;
+                        }
+                        String pend = extractPendingDdlStatus(txt);
+                        if (!pend.isEmpty() && statusFromClass.isEmpty()) {
+                            statusFromClass = pend;
+                        } else if (statusFromClass.isEmpty() && txt.length() <= 16) {
+                            statusFromClass = txt;
+                        }
+                        continue;
+                    }
+
+                    if (txt.length() <= 24) {
+                        if (isExcludedDdlStatus(txt)) {
+                            excluded = true;
+                            break;
+                        }
+                        String pend = extractPendingDdlStatus(txt);
+                        if (!pend.isEmpty()) {
+                            if (statusFromScan.isEmpty()) statusFromScan = pend;
+                            continue;
+                        }
+                    }
+
+                    if ("span".equals(tag) && courseCandidate.isEmpty()
+                            && !txt.equals(title)
+                            && txt.length() <= 40
+                            && !hasClassToken(tCls, "time")
+                            && !containsIgnoreCase(tCls, "time")
+                            && !txt.contains("截止")
+                            && !txt.contains("剩余")
+                            && !DDL_ISO_DATE_RE.matcher(txt).find()
+                            && !DDL_SCORE_RE.matcher(txt).matches()) {
+                        courseCandidate = txt;
+                    }
+                }
+                if (excluded) break;
+            }
+            if (excluded) continue;
+
+            String finalStatus = !statusFromClass.isEmpty() ? statusFromClass
+                    : (!statusFromScan.isEmpty() ? statusFromScan : "");
+            if (finalStatus.isEmpty()) {
+                String plainBlock = stripTagsAndCollapse(block);
+                if (isExcludedDdlStatus(plainBlock) && extractPendingDdlStatus(plainBlock).isEmpty()) {
+                    continue;
+                }
+                finalStatus = "未提交";
+            }
+
             DdlItem it = new DdlItem();
             it.title = title;
-            it.status = "未提交";
-            int winStart = m.end();
-            int winEnd = Math.min(html.length(), m.end() + 500);
-            int nextLi = indexOfIgnoreCase(html, "</li>", winStart);
-            if (nextLi >= winStart && nextLi < winEnd) {
-                winEnd = nextLi;
-            }
-            int nextItem = indexOfIgnoreCase(html, "overHidden2", winStart);
-            if (nextItem >= winStart && nextItem < winEnd) {
-                winEnd = nextItem;
-            }
-            String window = html.substring(winStart, winEnd);
-            Matcher dm = DDL_ISO_DATE_RE.matcher(window);
-            if (dm.find()) {
-                try {
-                    int yr = Integer.parseInt(dm.group(1));
-                    int mo = Integer.parseInt(dm.group(2));
-                    int dy = Integer.parseInt(dm.group(3));
-                    int hh = dm.group(4) != null ? Integer.parseInt(dm.group(4)) : 23;
-                    int mm = dm.group(5) != null ? Integer.parseInt(dm.group(5)) : 59;
-                    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
-                        it.deadline = String.format(Locale.US, "%04d-%02d-%02d %02d:%02d", yr, mo, dy, hh, mm);
-                        it.sortEpoch = (((long) yr * 10000L + mo * 100L + dy) * 10000L) + hh * 100L + mm;
-                    }
-                } catch (Throwable ignored) {}
-            }
+            it.course = courseCandidate;
+            it.status = finalStatus;
+            String ariaLabel = unescapeHtml(extractAttr(attrs, "aria-label"));
+            extractDdlDeadline(block + " " + ariaLabel, nowEpochMs, it);
             all.add(it);
         }
+
+        // 若页面完全不包含作业 <li> 结构，再回退按 overHidden2 扫描旧格式片段
+        if (!sawWorkLi) {
+            Matcher m = DDL_TITLE_RE.matcher(html);
+            while (m.find()) {
+                String title = stripTagsAndCollapse(m.group(1));
+                if (title.isEmpty()) continue;
+                int winStart = m.end();
+                int winEnd = Math.min(html.length(), m.end() + 500);
+                int nextLi = indexOfIgnoreCase(html, "</li>", winStart);
+                if (nextLi >= winStart && nextLi < winEnd) {
+                    winEnd = nextLi;
+                }
+                int nextItem = indexOfIgnoreCase(html, "overHidden2", winStart);
+                if (nextItem >= winStart && nextItem < winEnd) {
+                    winEnd = nextItem;
+                }
+                String window = html.substring(winStart, winEnd);
+                String plainWin = stripTagsAndCollapse(window);
+                if (isExcludedDdlStatus(plainWin) && extractPendingDdlStatus(plainWin).isEmpty()) {
+                    continue;
+                }
+                DdlItem it = new DdlItem();
+                it.title = title;
+                String pend = extractPendingDdlStatus(plainWin);
+                it.status = pend.isEmpty() ? "未提交" : pend;
+                extractDdlDeadline(window, nowEpochMs, it);
+                all.add(it);
+            }
+        }
+
         res.totalDetected = all.size();
         java.util.Collections.sort(all, new java.util.Comparator<DdlItem>() {
             @Override
@@ -862,6 +1079,146 @@ final class ChaoxingModels {
             res.items.addAll(all);
         }
         return res;
+    }
+
+    /** 原生拉取学习通全局未交作业列表（带多端点自动降级、gzip 与可信重定向校验）。 */
+    static DdlParseResult fetchDdlNative(String cookie, String userAgent) {
+        return fetchDdlFromEndpoints(DDL_ENDPOINTS, cookie, userAgent, CHAOXING_TRUST_CHECK, 8);
+    }
+
+    /** 包内可见：支持 JVM 本地 HttpServer 单测注入端点列表与白名单策略。 */
+    static DdlParseResult fetchDdlFromEndpoints(String[] endpoints, String cookie, String userAgent,
+                                                TrustUrlCheck trustCheck, int maxItems) {
+        DdlParseResult lastErr = new DdlParseResult();
+        if (endpoints == null || endpoints.length == 0) {
+            lastErr.error = "未配置作业接口地址";
+            return lastErr;
+        }
+        for (String ep : endpoints) {
+            if (isBlank(ep)) continue;
+            DdlParseResult attempt = fetchDdlSingleEndpoint(ep, cookie, userAgent, trustCheck, maxItems);
+            if (attempt.error.isEmpty()) {
+                return attempt;
+            }
+            // 登录失效或重定向安全拦截应立即中止，不再继续尝试备用端点
+            if ("need_login".equals(attempt.error)
+                    || attempt.error.startsWith("登录态")
+                    || attempt.error.contains("不受信任")
+                    || attempt.error.contains("不可信")) {
+                return attempt;
+            }
+            lastErr = attempt;
+        }
+        if (lastErr.error.isEmpty()) {
+            lastErr.error = "未获取到作业数据";
+        }
+        return lastErr;
+    }
+
+    private static DdlParseResult fetchDdlSingleEndpoint(String startUrl, String cookie, String userAgent,
+                                                         TrustUrlCheck trustCheck, int maxItems) {
+        DdlParseResult res = new DdlParseResult();
+        if (isBlank(startUrl)) {
+            res.error = "目标地址为空";
+            return res;
+        }
+        if (trustCheck != null && !trustCheck.isTrusted(startUrl)) {
+            res.error = "不可信目标地址";
+            return res;
+        }
+        String url = startUrl;
+        int redirects = 0;
+        while (true) {
+            HttpURLConnection conn = null;
+            try {
+                if (Thread.currentThread().isInterrupted()) {
+                    res.error = "已取消";
+                    return res;
+                }
+                URL u = new URL(url);
+                conn = (HttpURLConnection) u.openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(10000);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
+                conn.setRequestProperty("Accept-Encoding", "gzip");
+                conn.setRequestProperty("Referer", u.getProtocol() + "://" + u.getAuthority() + "/");
+                conn.setRequestProperty("User-Agent", userAgent == null ? "" : userAgent);
+                if (cookie != null && !cookie.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookie);
+                }
+
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    conn = null;
+                    if (location == null || location.trim().isEmpty()) {
+                        res.error = "重定向缺少 Location";
+                        return res;
+                    }
+                    String nextUrl = resolveUrl(url, location.trim());
+                    if (nextUrl.isEmpty()) {
+                        res.error = "重定向地址无效";
+                        return res;
+                    }
+                    if (isLoginUrl(nextUrl)) {
+                        res.error = "need_login";
+                        return res;
+                    }
+                    if (trustCheck != null && !trustCheck.isTrusted(nextUrl)) {
+                        res.error = "重定向地址不受信任";
+                        return res;
+                    }
+                    if (redirects >= MAX_REDIRECTS) {
+                        res.error = "重定向次数过多";
+                        return res;
+                    }
+                    url = nextUrl;
+                    redirects++;
+                    continue;
+                }
+
+                if (code == 401 || code == 403) {
+                    res.error = "登录态可能已过期（HTTP " + code + "）";
+                    return res;
+                }
+                if (code < 200 || code >= 300) {
+                    res.error = "HTTP " + code;
+                    return res;
+                }
+
+                InputStream is = conn.getInputStream();
+                if (is == null) {
+                    res.error = "响应为空";
+                    return res;
+                }
+                String ce = conn.getContentEncoding();
+                if (ce != null && ce.toLowerCase(Locale.ROOT).contains("gzip")) {
+                    is = new GZIPInputStream(is);
+                }
+                String html;
+                try {
+                    html = readLimitedUtf8(is, MAX_DDL_HTML_BYTES);
+                } finally {
+                    try { is.close(); } catch (Throwable ignored) {}
+                }
+                DdlParseResult parsed = parseDdlItems(html, maxItems);
+                if (parsed.items.isEmpty() && looksLikeLoginHtml(html)) {
+                    parsed.error = "need_login";
+                }
+                return parsed;
+            } catch (Throwable t) {
+                res.error = "网络异常：" + t.getClass().getSimpleName();
+                return res;
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
+            }
+        }
     }
 
     private static String readLimitedUtf8(InputStream is, int limit) throws Exception {

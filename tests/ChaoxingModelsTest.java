@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -360,6 +361,138 @@ public class ChaoxingModelsTest {
                         && "较晚作业".equals(ddlMany.items.get(1).title)
                         && "2026-12-31 23:59".equals(ddlMany.items.get(1).deadline)
                         && ddlMany.items.get(2).deadline.isEmpty());
+
+        // v3.1.3：stu-work 真实 <li data=...> 结构、非未交状态过滤、相对倒计时排序与端点自动降级
+        check("DDL_ENDPOINTS are trusted chaoxing URLs and avoid broken mooc2-ans/work/stu/work",
+                ChaoxingModels.DDL_ENDPOINTS.length >= 2
+                        && NetGuard.isTrustedWebUrl(ChaoxingModels.DDL_ENDPOINTS[0])
+                        && !ChaoxingModels.DDL_ENDPOINTS[0].contains("/mooc2-ans/work/stu/work"));
+
+        long fixedNow = new java.util.GregorianCalendar(2026, java.util.Calendar.DECEMBER, 29, 17, 0, 0).getTimeInMillis();
+        String stuWorkHtml = "<ul>"
+                + "<li data=\"https://mooc1-api.chaoxing.com/work/phone/doHomeWork?workId=1\">"
+                + "<p>已完成实验</p><span class=\"status\">已完成</span><span>大学生科技素养</span></li>"
+                + "<li data=\"https://mooc1-api.chaoxing.com/work/phone/doHomeWork?workId=2\">"
+                + "<p>已批阅作业</p><span class=\"status\">96分</span><span>数据结构</span></li>"
+                + "<li data=\"https://mooc1-api.chaoxing.com/work/phone/doHomeWork?workId=3\">"
+                + "<p>已过期作业</p><span class=\"status\">已过期</span><span>高等数学</span></li>"
+                + "<li data=\"https://mooc1-api.chaoxing.com/work/phone/doHomeWork?workId=4\">"
+                + "<p>较晚绝对日期作业</p><span class=\"status\">未交</span><span>操作系统</span><span>截止：2026-12-31 20:00</span></li>"
+                + "<li data=\"https://mooc1-api.chaoxing.com/work/phone/doHomeWork?workId=5\">"
+                + "<p>紧急倒计时作业</p><span class=\"status\">待做</span><span>大学生科技素养</span><span class=\"time\">剩余2小时30分钟</span></li>"
+                + "<li data=\"https://mooc1-api.chaoxing.com/work/phone/doHomeWork?workId=6\">"
+                + "<p>无时间退回作业</p><span class=\"status\">重做</span><span>计算机网络</span></li>"
+                + "</ul>";
+        ChaoxingModels.DdlParseResult stuRes = ChaoxingModels.parseDdlItems(stuWorkHtml, 8, fixedNow);
+        check("parseDdlItems stu-work filters finished/scored/expired and keeps pending",
+                stuRes.items.size() == 3 && !stuRes.hasMore && stuRes.totalDetected == 3);
+        check("parseDdlItems stu-work sorts countdown before later absolute date and undated last",
+                stuRes.items.size() == 3
+                        && "紧急倒计时作业".equals(stuRes.items.get(0).title)
+                        && "待做".equals(stuRes.items.get(0).status)
+                        && "大学生科技素养".equals(stuRes.items.get(0).course)
+                        && "剩余2小时30分钟".equals(stuRes.items.get(0).deadline)
+                        && "较晚绝对日期作业".equals(stuRes.items.get(1).title)
+                        && "操作系统".equals(stuRes.items.get(1).course)
+                        && "2026-12-31 20:00".equals(stuRes.items.get(1).deadline)
+                        && "无时间退回作业".equals(stuRes.items.get(2).title)
+                        && "重做".equals(stuRes.items.get(2).status)
+                        && stuRes.items.get(2).deadline.isEmpty());
+
+        String allDoneHtml = "<ul>"
+                + "<li data=\"https://mooc1-api.chaoxing.com/work/phone/doHomeWork?workId=9\">"
+                + "<p class=\"overHidden2\">已交作业</p><span class=\"status\">待批阅</span></li>"
+                + "</ul>";
+        ChaoxingModels.DdlParseResult allDoneRes = ChaoxingModels.parseDdlItems(allDoneHtml, 8, fixedNow);
+        check("parseDdlItems returns 0 when all work li items are submitted",
+                allDoneRes.items.isEmpty() && allDoneRes.totalDetected == 0);
+
+        // 本地 HttpServer 验证 fetchDdlFromEndpoints：404 自动降级、gzip、可信重定向、登录失效短路、不可信重定向拦截
+        HttpServer ddlServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        final java.util.concurrent.atomic.AtomicInteger fallbackHits = new java.util.concurrent.atomic.AtomicInteger(0);
+        try {
+            final int ddlPort = ddlServer.getAddress().getPort();
+            final String ddlBase = "http://127.0.0.1:" + ddlPort;
+            ddlServer.createContext("/ddl-404", new HttpHandler() {
+                @Override public void handle(HttpExchange ex) throws IOException {
+                    byte[] body = "Not Found".getBytes(StandardCharsets.UTF_8);
+                    ex.sendResponseHeaders(404, body.length);
+                    try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+                }
+            });
+            ddlServer.createContext("/ddl-ok-gz", new HttpHandler() {
+                @Override public void handle(HttpExchange ex) throws IOException {
+                    fallbackHits.incrementAndGet();
+                    ByteArrayOutputStream gz = new ByteArrayOutputStream();
+                    try (GZIPOutputStream gos = new GZIPOutputStream(gz)) {
+                        gos.write(stuWorkHtml.getBytes(StandardCharsets.UTF_8));
+                    }
+                    byte[] body = gz.toByteArray();
+                    ex.getResponseHeaders().set("Content-Encoding", "gzip");
+                    ex.getResponseHeaders().set("Content-Type", "text/html; charset=UTF-8");
+                    ex.sendResponseHeaders(200, body.length);
+                    try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+                }
+            });
+            ddlServer.createContext("/ddl-redir-ok", new HttpHandler() {
+                @Override public void handle(HttpExchange ex) throws IOException {
+                    ex.getResponseHeaders().set("Location", "/ddl-ok-gz");
+                    ex.sendResponseHeaders(302, -1);
+                    ex.close();
+                }
+            });
+            ddlServer.createContext("/ddl-redir-login", new HttpHandler() {
+                @Override public void handle(HttpExchange ex) throws IOException {
+                    ex.getResponseHeaders().set("Location", "https://passport2.chaoxing.com/login?fid=0");
+                    ex.sendResponseHeaders(302, -1);
+                    ex.close();
+                }
+            });
+            ddlServer.createContext("/ddl-redir-evil", new HttpHandler() {
+                @Override public void handle(HttpExchange ex) throws IOException {
+                    ex.getResponseHeaders().set("Location", "https://evil.example.com/phish");
+                    ex.sendResponseHeaders(302, -1);
+                    ex.close();
+                }
+            });
+            ddlServer.start();
+
+            ChaoxingModels.DdlParseResult fbRes = ChaoxingModels.fetchDdlFromEndpoints(
+                    new String[]{ ddlBase + "/ddl-404", ddlBase + "/ddl-redir-ok" },
+                    "UID=1", "UA", null, 8);
+            check("fetchDdlFromEndpoints falls back past 404, follows redirect & gunzips",
+                    fbRes.error.isEmpty() && fbRes.items.size() == 3);
+
+            int hitsBeforeLogin = fallbackHits.get();
+            ChaoxingModels.DdlParseResult loginRes = ChaoxingModels.fetchDdlFromEndpoints(
+                    new String[]{ ddlBase + "/ddl-redir-login", ddlBase + "/ddl-ok-gz" },
+                    "UID=1", "UA",
+                    new ChaoxingModels.TrustUrlCheck() {
+                        @Override public boolean isTrusted(String u) {
+                            return u.startsWith(ddlBase + "/") || NetGuard.isTrustedWebUrl(u);
+                        }
+                    }, 8);
+            check("fetchDdlFromEndpoints stops immediately on need_login without hitting backup",
+                    "need_login".equals(loginRes.error) && fallbackHits.get() == hitsBeforeLogin);
+
+            ChaoxingModels.DdlParseResult evilRes = ChaoxingModels.fetchDdlFromEndpoints(
+                    new String[]{ ddlBase + "/ddl-redir-evil" },
+                    "UID=1", "UA",
+                    new ChaoxingModels.TrustUrlCheck() {
+                        @Override public boolean isTrusted(String u) {
+                            return u.startsWith(ddlBase + "/") || NetGuard.isTrustedWebUrl(u);
+                        }
+                    }, 8);
+            check("fetchDdlFromEndpoints blocks untrusted redirect",
+                    "重定向地址不受信任".equals(evilRes.error));
+
+            ChaoxingModels.DdlParseResult all404 = ChaoxingModels.fetchDdlFromEndpoints(
+                    new String[]{ ddlBase + "/ddl-404" }, "UID=1", "UA", null, 8);
+            check("fetchDdlFromEndpoints reports HTTP 404 when all endpoints fail",
+                    "HTTP 404".equals(all404.error));
+        } finally {
+            ddlServer.stop(0);
+        }
 
         System.out.println("RESULT passed=" + passed + " failed=" + failed);
         if (failed > 0) System.exit(1);
